@@ -1,0 +1,118 @@
+import type { EventActor } from '@lib-infrastructure/core';
+import type { Page } from '@lib-infrastructure/pagination';
+import type {
+  ApprovalDecision,
+  ApprovalRequestRecord,
+  ApprovalRequestView,
+  ApprovalScope,
+  ApprovalScopeApproversRecord,
+  ApprovalStatus,
+  ApprovalSubject,
+} from '../../domain/models/approval-request';
+
+export type ApprovalListScope =
+  | {
+      readonly kind: 'inbox';
+      readonly actorId: string;
+      readonly canDecideAll: boolean;
+    }
+  | {
+      readonly kind: 'mine';
+      readonly actorId: string;
+    }
+  | {
+      readonly kind: 'all';
+    };
+
+export interface ApprovalListFilter {
+  readonly sort?: string;
+  readonly order?: 'asc' | 'desc';
+  readonly limit?: number;
+  readonly cursor?: string;
+  readonly anchor?: string;
+  readonly status?: ApprovalStatus;
+  readonly subjectType?: string;
+  readonly projectId?: string;
+}
+
+export interface DecideIfPendingParams {
+  readonly id: string;
+  readonly expectedVersion: number;
+  readonly status: 'approved' | 'rejected';
+  readonly decision: ApprovalDecision;
+  readonly updatedAt: Date;
+}
+
+export interface ReassignPendingParams {
+  readonly projectId: string;
+  readonly approvers: readonly string[];
+  readonly approversAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface ApprovalRequestRepositoryPort {
+  findById(id: string): Promise<ApprovalRequestRecord | null>;
+  findPendingBySubject(
+    subjectType: string,
+    subjectId: string,
+  ): Promise<ApprovalRequestRecord | null>;
+  insert(record: ApprovalRequestRecord): Promise<void>;
+  decideIfPending(
+    params: DecideIfPendingParams,
+  ): Promise<ApprovalRequestRecord | null>;
+  reassignPendingByScope(params: ReassignPendingParams): Promise<number>;
+  list(
+    scope: ApprovalListScope,
+    filter: ApprovalListFilter,
+  ): Promise<Page<ApprovalRequestView>>;
+}
+
+export interface ApprovalScopeRepositoryPort {
+  findByProjectId(
+    projectId: string,
+  ): Promise<ApprovalScopeApproversRecord | null>;
+  lockAndFindByProjectId(
+    projectId: string,
+  ): Promise<ApprovalScopeApproversRecord | null>;
+  upsert(record: ApprovalScopeApproversRecord): Promise<void>;
+}
+
+export interface AuthorizationCheckerPort {
+  hasPermission(userId: string, permission: string): Promise<boolean>;
+}
+
+export interface ApprovalApprovedPayload {
+  readonly requestId: string;
+  readonly subject: ApprovalSubject;
+  readonly scope?: ApprovalScope;
+  readonly requestedBy: EventActor;
+  readonly decidedBy: string;
+  readonly note?: string;
+  readonly auto: boolean;
+}
+
+export interface ApprovalRejectedPayload {
+  readonly requestId: string;
+  readonly subject: ApprovalSubject;
+  readonly scope?: ApprovalScope;
+  readonly requestedBy: EventActor;
+  readonly decidedBy: string;
+  readonly note: string;
+}
+
+export interface ApprovalEventPublisherPort {
+  publishApproved(payload: ApprovalApprovedPayload): void;
+  publishRejected(payload: ApprovalRejectedPayload): void;
+}
+
+export interface ApprovalClockPort {
+  now(): Date;
+}
+
+export interface ApprovalIdGeneratorPort {
+  next(): string;
+}
+
+export interface TransactionRunnerPort {
+  run<T>(fn: () => Promise<T>): Promise<T>;
+}

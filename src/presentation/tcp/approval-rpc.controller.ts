@@ -1,0 +1,85 @@
+import { Controller, UseFilters } from '@nestjs/common';
+import { CommandBus, QueryBus } from '@nestjs/cqrs';
+import { MessagePattern, Payload } from '@nestjs/microservices';
+import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
+import { CurrentActor } from '@lib-infrastructure/gateway-rpc/worker';
+import type { Page } from '@lib-infrastructure/pagination';
+import {
+  ApproveApprovalCommand,
+  RejectApprovalCommand,
+} from '../../application/commands/decide-approval.command';
+import {
+  GetApprovalQuery,
+  ListAllApprovalsQuery,
+  ListInboxApprovalsQuery,
+  ListMineApprovalsQuery,
+} from '../../application/queries/approval.queries';
+import type { ApprovalRequestView } from '../../domain/models/approval-request';
+import {
+  ApproveApprovalInput,
+  GetApprovalInput,
+  ListApprovalsInput,
+  RejectApprovalInput,
+} from './dto/approval.inputs';
+import { ApprovalErrorFilter } from './filters/approval-error.filter';
+
+@Controller()
+@UseFilters(ApprovalErrorFilter)
+export class ApprovalRpcController {
+  constructor(
+    private readonly commandBus: CommandBus,
+    private readonly queryBus: QueryBus,
+  ) {}
+
+  @MessagePattern('approval.inbox.list')
+  listInbox(
+    @Payload() input: ListApprovalsInput,
+    @CurrentActor() actor: GatewayActor,
+  ): Promise<Page<ApprovalRequestView>> {
+    return this.queryBus.execute(new ListInboxApprovalsQuery(actor, input));
+  }
+
+  @MessagePattern('approval.mine.list')
+  listMine(
+    @Payload() input: ListApprovalsInput,
+    @CurrentActor() actor: GatewayActor,
+  ): Promise<Page<ApprovalRequestView>> {
+    return this.queryBus.execute(new ListMineApprovalsQuery(actor, input));
+  }
+
+  @MessagePattern('approval.list')
+  listAll(
+    @Payload() input: ListApprovalsInput,
+    @CurrentActor() actor: GatewayActor,
+  ): Promise<Page<ApprovalRequestView>> {
+    return this.queryBus.execute(new ListAllApprovalsQuery(actor, input));
+  }
+
+  @MessagePattern('approval.get')
+  get(
+    @Payload() input: GetApprovalInput,
+    @CurrentActor() actor: GatewayActor,
+  ): Promise<ApprovalRequestView> {
+    return this.queryBus.execute(new GetApprovalQuery(actor, input.id));
+  }
+
+  @MessagePattern('approval.approve')
+  approve(
+    @Payload() input: ApproveApprovalInput,
+    @CurrentActor() actor: GatewayActor,
+  ): Promise<ApprovalRequestView> {
+    return this.commandBus.execute(
+      new ApproveApprovalCommand(actor, input.id, input.note),
+    );
+  }
+
+  @MessagePattern('approval.reject')
+  reject(
+    @Payload() input: RejectApprovalInput,
+    @CurrentActor() actor: GatewayActor,
+  ): Promise<ApprovalRequestView> {
+    return this.commandBus.execute(
+      new RejectApprovalCommand(actor, input.id, input.note),
+    );
+  }
+}

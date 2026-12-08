@@ -1,0 +1,213 @@
+import type { EventActor } from '@lib-infrastructure/core';
+import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
+import {
+  APPROVAL_DECIDE_PERMISSION,
+  APPROVAL_READ_ALL_PERMISSION,
+  MAX_DECISION_NOTE_LENGTH,
+  type ApprovalRequestRecord,
+  type ApprovalRequestView,
+  type ApprovalScope,
+  type ApprovalScopeApproversRecord,
+  type ApprovalSubject,
+} from '../models/approval-request';
+
+export function resolveEffectiveApprovers(
+  eventApprovers: readonly string[],
+  eventOccurredAt: Date,
+  scopeRecord: ApprovalScopeApproversRecord | null,
+): { approvers: string[]; approversAt: Date } {
+  if (
+    scopeRecord &&
+    scopeRecord.occurredAt.getTime() > eventOccurredAt.getTime()
+  ) {
+    return {
+      approvers: [...scopeRecord.approvers],
+      approversAt: scopeRecord.occurredAt,
+    };
+  }
+  return {
+    approvers: [...eventApprovers],
+    approversAt: eventOccurredAt,
+  };
+}
+
+export function shouldApplyReassign(
+  eventOccurredAt: Date,
+  existingScope: ApprovalScopeApproversRecord | null,
+): boolean {
+  if (!existingScope) return true;
+  return eventOccurredAt.getTime() > existingScope.occurredAt.getTime();
+}
+
+export function canActorSelfApprove(
+  actor: EventActor,
+  approvers: readonly string[],
+  hasDecidePermission: boolean,
+): boolean {
+  if (actor.type !== 'user') return false;
+  return approvers.includes(actor.id) || hasDecidePermission;
+}
+
+export function buildApprovalRequestRecord(params: {
+  id: string;
+  subject: ApprovalSubject;
+  scope?: ApprovalScope;
+  requestedBy: EventActor;
+  sourceEventId: string;
+  source: string;
+  approvers: readonly string[];
+  approversAt: Date;
+  autoApprove: boolean;
+  now: Date;
+}): ApprovalRequestRecord {
+  const autoApproved = params.autoApprove && params.requestedBy.type === 'user';
+  return {
+    _id: params.id,
+    subject: {
+      type: params.subject.type,
+      id: params.subject.id,
+      label: params.subject.label,
+    },
+    ...(params.scope !== undefined
+      ? {
+          scope: {
+            projectId: params.scope.projectId,
+            label: params.scope.label,
+          },
+        }
+      : {}),
+    requestedBy: {
+      type: params.requestedBy.type,
+      id: params.requestedBy.id,
+    },
+    sourceEventId: params.sourceEventId,
+    source: params.source,
+    approvers: [...params.approvers],
+    approversAt: params.approversAt,
+    status: autoApproved ? 'approved' : 'pending',
+    ...(autoApproved
+      ? {
+          decision: {
+            by: params.requestedBy.id,
+            at: params.now,
+            auto: true,
+          },
+        }
+      : {}),
+    createdAt: params.now,
+    updatedAt: params.now,
+    version: 1,
+  };
+}
+
+export function canDecideApproval(
+  actor: GatewayActor,
+  request: Pick<ApprovalRequestRecord, 'approvers'>,
+): boolean {
+  return (
+    actor.permissions.has(APPROVAL_DECIDE_PERMISSION) ||
+    request.approvers.includes(actor.userId)
+  );
+}
+
+export function canReadAllApprovals(actor: GatewayActor): boolean {
+  return actor.permissions.has(APPROVAL_READ_ALL_PERMISSION);
+}
+
+export function canViewApproval(
+  actor: GatewayActor,
+  request: Pick<ApprovalRequestRecord, 'requestedBy' | 'approvers'>,
+): boolean {
+  if (
+    request.requestedBy.type === 'user' &&
+    request.requestedBy.id === actor.userId
+  ) {
+    return true;
+  }
+  return (
+    request.approvers.includes(actor.userId) ||
+    actor.permissions.has(APPROVAL_DECIDE_PERMISSION) ||
+    actor.permissions.has(APPROVAL_READ_ALL_PERMISSION)
+  );
+}
+
+export type NoteValidationResult =
+  | { readonly ok: true; readonly note?: string }
+  | { readonly ok: false; readonly message: string };
+
+export function normalizeDecisionNote(
+  decision: 'approved' | 'rejected',
+  rawNote: unknown,
+): NoteValidationResult {
+  if (rawNote === undefined) {
+    if (decision === 'rejected') {
+      return { ok: false, message: 'Rejection note is required' };
+    }
+    return { ok: true, note: undefined };
+  }
+  if (typeof rawNote !== 'string') {
+    return { ok: false, message: 'Decision note must be a string' };
+  }
+  const trimmed = rawNote.trim();
+  if (trimmed.length > MAX_DECISION_NOTE_LENGTH) {
+    return {
+      ok: false,
+      message: `Decision note must not exceed ${MAX_DECISION_NOTE_LENGTH} characters`,
+    };
+  }
+  if (decision === 'rejected' && trimmed.length === 0) {
+    return { ok: false, message: 'Rejection note must not be empty' };
+  }
+  return { ok: true, note: trimmed.length > 0 ? trimmed : undefined };
+}
+
+function toIso(value: Date | string): string {
+  return value instanceof Date
+    ? value.toISOString()
+    : new Date(value).toISOString();
+}
+
+export function toApprovalRequestView(
+  doc: ApprovalRequestRecord,
+): ApprovalRequestView {
+  return {
+    id: doc._id,
+    subject: {
+      type: doc.subject.type,
+      id: doc.subject.id,
+      label: doc.subject.label,
+    },
+    ...(doc.scope !== undefined
+      ? {
+          scope: {
+            projectId: doc.scope.projectId,
+            label: doc.scope.label,
+          },
+        }
+      : {}),
+    requestedBy: {
+      type: doc.requestedBy.type,
+      id: doc.requestedBy.id,
+    },
+    sourceEventId: doc.sourceEventId,
+    source: doc.source,
+    approvers: [...doc.approvers],
+    approversAt: toIso(doc.approversAt),
+    status: doc.status,
+    ...(doc.decision !== undefined
+      ? {
+          decision: {
+            by: doc.decision.by,
+            at: toIso(doc.decision.at),
+            ...(doc.decision.note !== undefined
+              ? { note: doc.decision.note }
+              : {}),
+            auto: doc.decision.auto,
+          },
+        }
+      : {}),
+    createdAt: toIso(doc.createdAt),
+    updatedAt: toIso(doc.updatedAt),
+    version: doc.version,
+  };
+}
