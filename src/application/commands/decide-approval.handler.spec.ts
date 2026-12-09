@@ -62,6 +62,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       list: jest.fn(),
     };
     events = {
+      publishCreated: jest.fn(),
       publishApproved: jest.fn(),
       publishRejected: jest.fn(),
     };
@@ -159,7 +160,9 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       requestedBy: pending.requestedBy,
       decidedBy: 'u-pm',
       note: 'Fix hours',
+      auto: false,
     });
+    expect(events.publishCreated).not.toHaveBeenCalled();
   });
 
   it('rejects blank note on reject with VALIDATION_ERROR before opening transaction', async () => {

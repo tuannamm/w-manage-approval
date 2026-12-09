@@ -128,6 +128,7 @@ async function decideApproval(params: {
         requestedBy: updated.requestedBy,
         decidedBy: params.actor.userId,
         note: noteCheck.note!,
+        auto: false,
       });
     }
 

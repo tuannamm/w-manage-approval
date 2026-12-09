@@ -81,6 +81,14 @@ export interface AuthorizationCheckerPort {
   hasPermission(userId: string, permission: string): Promise<boolean>;
 }
 
+export interface ApprovalCreatedPayload {
+  readonly requestId: string;
+  readonly subject: ApprovalSubject;
+  readonly scope?: ApprovalScope;
+  readonly requestedBy: EventActor;
+  readonly approvers: readonly string[];
+}
+
 export interface ApprovalApprovedPayload {
   readonly requestId: string;
   readonly subject: ApprovalSubject;
@@ -98,9 +106,11 @@ export interface ApprovalRejectedPayload {
   readonly requestedBy: EventActor;
   readonly decidedBy: string;
   readonly note: string;
+  readonly auto: boolean;
 }
 
 export interface ApprovalEventPublisherPort {
+  publishCreated(payload: ApprovalCreatedPayload): void;
   publishApproved(payload: ApprovalApprovedPayload): void;
   publishRejected(payload: ApprovalRejectedPayload): void;
 }

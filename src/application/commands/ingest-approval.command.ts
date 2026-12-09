@@ -173,6 +173,14 @@ export class IngestApprovalHandler
         decidedBy: record.decision.by,
         auto: true,
       });
+    } else if (record.status === 'pending') {
+      this.events.publishCreated({
+        requestId: record._id,
+        subject: record.subject,
+        ...(record.scope !== undefined ? { scope: record.scope } : {}),
+        requestedBy: record.requestedBy,
+        approvers: [...record.approvers],
+      });
     }
   }
 }

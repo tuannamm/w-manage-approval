@@ -506,7 +506,16 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
       amqpChannel.on('error', () => undefined);
       await amqpChannel.assertExchange(exchange, 'topic', { durable: true });
       await amqpChannel.assertQueue(observerQueue, { durable: false });
-      await amqpChannel.bindQueue(observerQueue, exchange, 'approval_request.*');
+      await amqpChannel.bindQueue(
+        observerQueue,
+        exchange,
+        'approval_request.approved',
+      );
+      await amqpChannel.bindQueue(
+        observerQueue,
+        exchange,
+        'approval_request.rejected',
+      );
 
       workerMongoConn = await createConnection(workerMongoUri).asPromise();
       approvalsCol = workerMongoConn.db!.collection(approvalCollection);

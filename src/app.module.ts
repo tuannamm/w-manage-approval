@@ -43,6 +43,7 @@ import {
 } from './bootstrap/tokens';
 import {
   ApprovalRequestApprovedEvent,
+  ApprovalRequestCreatedEvent,
   ApprovalRequestRejectedEvent,
   OutboxApprovalEventPublisher,
 } from './infrastructure/events/approval-decision.events';
@@ -90,6 +91,7 @@ export class AppModule {
           ...(options.relay !== undefined ? { relay: options.relay } : {}),
         }),
         EventPublishModule.forFeature([
+          ApprovalRequestCreatedEvent,
           ApprovalRequestApprovedEvent,
           ApprovalRequestRejectedEvent,
         ]),

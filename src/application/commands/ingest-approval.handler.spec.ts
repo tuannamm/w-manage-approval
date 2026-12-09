@@ -74,6 +74,7 @@ describe('IngestApprovalHandler', () => {
       hasPermission: jest.fn().mockResolvedValue(false),
     };
     events = {
+      publishCreated: jest.fn(),
       publishApproved: jest.fn(),
       publishRejected: jest.fn(),
     };
@@ -131,6 +132,7 @@ describe('IngestApprovalHandler', () => {
 
     expect(requests.insert).not.toHaveBeenCalled();
     expect(authz.hasPermission).not.toHaveBeenCalled();
+    expect(events.publishCreated).not.toHaveBeenCalled();
     expect(events.publishApproved).not.toHaveBeenCalled();
   });
 
@@ -161,6 +163,13 @@ describe('IngestApprovalHandler', () => {
         version: 1,
       }),
     );
+    expect(events.publishCreated).toHaveBeenCalledWith({
+      requestId: 'req-1',
+      subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+      scope: { projectId: 'proj-1', label: 'Core' },
+      requestedBy: { type: 'user', id: 'u-member' },
+      approvers: ['u-pm'],
+    });
     expect(events.publishApproved).not.toHaveBeenCalled();
   });
 
@@ -185,6 +194,13 @@ describe('IngestApprovalHandler', () => {
         approvers: [],
       }),
     );
+    expect(events.publishCreated).toHaveBeenCalledTimes(1);
+    expect(events.publishCreated).toHaveBeenLastCalledWith({
+      requestId: 'req-1',
+      subject: { type: 'timesheet', id: 'ts-empty-1', label: 'Week 49' },
+      requestedBy: { type: 'user', id: 'u-member' },
+      approvers: [],
+    });
     expect(events.publishApproved).not.toHaveBeenCalled();
 
     authz.hasPermission.mockResolvedValueOnce(true);
@@ -210,6 +226,7 @@ describe('IngestApprovalHandler', () => {
         decision: { by: 'u-senior', at: fixedNow, auto: true },
       }),
     );
+    expect(events.publishCreated).toHaveBeenCalledTimes(1);
     expect(events.publishApproved).toHaveBeenCalledWith({
       requestId: 'req-2',
       subject: { type: 'timesheet', id: 'ts-empty-2', label: 'Week 50' },
@@ -237,6 +254,13 @@ describe('IngestApprovalHandler', () => {
         approvers: ['u-pm'],
       }),
     );
+    expect(events.publishCreated).toHaveBeenCalledWith({
+      requestId: 'req-1',
+      subject: { type: 'expense', id: 'exp-1', label: 'No scope' },
+      requestedBy: { type: 'user', id: 'u-member' },
+      approvers: ['u-pm'],
+    });
+    expect(events.publishCreated.mock.calls[0][0]).not.toHaveProperty('scope');
   });
 
   it('uses higher revision approval_scope_approvers when reassign arrived before lower-revision request', async () => {
@@ -262,6 +286,13 @@ describe('IngestApprovalHandler', () => {
         approversRevision: 3,
       }),
     );
+    expect(events.publishCreated).toHaveBeenCalledWith({
+      requestId: 'req-1',
+      subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+      scope: { projectId: 'proj-1', label: 'Core' },
+      requestedBy: { type: 'user', id: 'u-member' },
+      approvers: ['u-pm-new'],
+    });
   });
 
   it('auto-approves without calling authz RPC when user actor is in effective approvers', async () => {
@@ -283,6 +314,7 @@ describe('IngestApprovalHandler', () => {
         decision: { by: 'u-pm', at: fixedNow, auto: true },
       }),
     );
+    expect(events.publishCreated).not.toHaveBeenCalled();
     expect(events.publishApproved).toHaveBeenCalledWith({
       requestId: 'req-1',
       subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
@@ -316,6 +348,7 @@ describe('IngestApprovalHandler', () => {
         decision: { by: 'u-senior', at: fixedNow, auto: true },
       }),
     );
+    expect(events.publishCreated).not.toHaveBeenCalled();
     expect(events.publishApproved).toHaveBeenCalledWith({
       requestId: 'req-1',
       subject: { type: 'timesheet', id: 'ts-2', label: 'Week 49' },
@@ -361,6 +394,12 @@ describe('IngestApprovalHandler', () => {
         requestedBy: { type: 'system', id: 'w-scheduler' },
       }),
     );
+    expect(events.publishCreated).toHaveBeenCalledWith({
+      requestId: 'req-1',
+      subject: { type: 'timesheet', id: 'ts-4', label: 'Week 49' },
+      requestedBy: { type: 'system', id: 'w-scheduler' },
+      approvers: ['w-scheduler'],
+    });
     expect(events.publishApproved).not.toHaveBeenCalled();
   });
 
@@ -391,6 +430,7 @@ describe('IngestApprovalHandler', () => {
       approversRevision: 2,
       updatedAt: fixedNow,
     });
+    expect(events.publishCreated).not.toHaveBeenCalled();
   });
 
   it('ignores stale reassign with revision less than or equal to stored scope record', async () => {
