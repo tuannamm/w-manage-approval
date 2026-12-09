@@ -111,7 +111,6 @@ describe('approval query handlers', () => {
       sourceEventId: 'evt-1',
       source: 'w-resource-management',
       approvers: ['u-pm'],
-      approversAt: ts,
       status: 'pending',
       createdAt: ts,
       updatedAt: ts,

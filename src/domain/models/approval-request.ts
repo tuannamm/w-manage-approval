@@ -3,6 +3,8 @@ import type { EventActor } from '@lib-infrastructure/core';
 export const APPROVAL_DECIDE_PERMISSION = 'approvals:decide';
 export const APPROVAL_READ_ALL_PERMISSION = 'approvals:read-all';
 export const MAX_DECISION_NOTE_LENGTH = 1000;
+export const MAX_APPROVAL_LABEL_LENGTH = 200;
+export const MAX_APPROVAL_APPROVERS = 50;
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 
@@ -32,7 +34,7 @@ export interface ApprovalRequestRecord {
   readonly sourceEventId: string;
   readonly source: string;
   readonly approvers: string[];
-  readonly approversAt: Date;
+  readonly approversRevision?: number;
   readonly status: ApprovalStatus;
   readonly decision?: ApprovalDecision;
   readonly createdAt: Date;
@@ -55,7 +57,7 @@ export interface ApprovalRequestView {
   readonly sourceEventId: string;
   readonly source: string;
   readonly approvers: string[];
-  readonly approversAt: string;
+  readonly approversRevision?: number;
   readonly status: ApprovalStatus;
   readonly decision?: ApprovalDecisionView;
   readonly createdAt: string;
@@ -66,5 +68,5 @@ export interface ApprovalRequestView {
 export interface ApprovalScopeApproversRecord {
   readonly _id: string;
   readonly approvers: string[];
-  readonly occurredAt: Date;
+  readonly revision: number;
 }

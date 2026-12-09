@@ -46,7 +46,7 @@ export interface DecideIfPendingParams {
 export interface ReassignPendingParams {
   readonly projectId: string;
   readonly approvers: readonly string[];
-  readonly approversAt: Date;
+  readonly approversRevision: number;
   readonly updatedAt: Date;
 }
 

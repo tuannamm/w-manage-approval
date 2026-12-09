@@ -1,7 +1,6 @@
 import { Inject } from '@nestjs/common';
 import { CommandHandler, type ICommandHandler } from '@nestjs/cqrs';
-import { findApprovalBlockIssues } from '@lib-infrastructure/core';
-import type { ConsumedEnvelope } from '@lib-infrastructure/events';
+import type { EventActor } from '@lib-infrastructure/core';
 import { NonRetryableError } from '@lib-infrastructure/rabbitmq';
 import {
   APPROVAL_CLOCK,
@@ -11,7 +10,11 @@ import {
   APPROVAL_SCOPE_REPOSITORY,
   AUTHORIZATION_CHECKER,
 } from '../../bootstrap/tokens';
-import { APPROVAL_DECIDE_PERMISSION } from '../../domain/models/approval-request';
+import {
+  APPROVAL_DECIDE_PERMISSION,
+  type ApprovalScope,
+  type ApprovalSubject,
+} from '../../domain/models/approval-request';
 import {
   buildApprovalRequestRecord,
   canActorSelfApprove,
@@ -27,10 +30,30 @@ import type {
   AuthorizationCheckerPort,
 } from '../ports/approval.ports';
 
+export type IngestApprovalInput =
+  | {
+      readonly kind: 'create_request';
+      readonly sourceEventId: string;
+      readonly source: string;
+      readonly actor: EventActor;
+      readonly subject: ApprovalSubject;
+      readonly scope?: ApprovalScope;
+      readonly scopeRevision?: number;
+      readonly approvers: readonly string[];
+    }
+  | {
+      readonly kind: 'reassign_approvers';
+      readonly scope: ApprovalScope;
+      readonly scopeRevision: number;
+      readonly approvers: readonly string[];
+    };
+
+function isValidScopeRevision(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1;
+}
+
 export class IngestApprovalCommand {
-  constructor(
-    readonly envelope: ConsumedEnvelope<Record<string, unknown>>,
-  ) {}
+  constructor(readonly input: IngestApprovalInput) {}
 }
 
 @CommandHandler(IngestApprovalCommand)
@@ -53,88 +76,88 @@ export class IngestApprovalHandler
   ) {}
 
   async execute(command: IngestApprovalCommand): Promise<void> {
-    const { envelope } = command;
-    if (envelope.approval === undefined) {
-      return;
-    }
+    const { input } = command;
 
-    const issues = findApprovalBlockIssues(envelope.approval);
-    if (issues.length > 0) {
-      throw new NonRetryableError(
-        `invalid-approval: ${issues.join(', ')}`,
-      );
-    }
-
-    const occurredAt = new Date(envelope.occurredAt);
-    if (Number.isNaN(occurredAt.getTime())) {
-      throw new NonRetryableError('invalid-occurred-at');
-    }
-
-    const approval = envelope.approval;
-    if (approval.intent === 'reassign') {
+    if (input.kind === 'reassign_approvers') {
+      if (!isValidScopeRevision(input.scopeRevision)) {
+        throw new NonRetryableError('invalid-scope-revision');
+      }
       const existingScope = await this.scopes.lockAndFindByProjectId(
-        approval.scope.projectId,
+        input.scope.projectId,
       );
-      if (!shouldApplyReassign(occurredAt, existingScope)) {
+      if (!shouldApplyReassign(input.scopeRevision, existingScope)) {
         return;
       }
       await this.scopes.upsert({
-        _id: approval.scope.projectId,
-        approvers: [...approval.approvers],
-        occurredAt,
+        _id: input.scope.projectId,
+        approvers: [...input.approvers],
+        revision: input.scopeRevision,
       });
       await this.requests.reassignPendingByScope({
-        projectId: approval.scope.projectId,
-        approvers: [...approval.approvers],
-        approversAt: occurredAt,
+        projectId: input.scope.projectId,
+        approvers: [...input.approvers],
+        approversRevision: input.scopeRevision,
         updatedAt: this.clock.now(),
       });
       return;
     }
 
+    if (input.scope !== undefined && !isValidScopeRevision(input.scopeRevision)) {
+      throw new NonRetryableError('invalid-scope-revision');
+    }
+    if (input.scope === undefined && input.scopeRevision !== undefined) {
+      throw new NonRetryableError('invalid-scope-revision');
+    }
+
     const existingPending = await this.requests.findPendingBySubject(
-      approval.subject.type,
-      approval.subject.id,
+      input.subject.type,
+      input.subject.id,
     );
     if (existingPending) {
       return;
     }
 
-    const scopeRecord = approval.scope
-      ? await this.scopes.lockAndFindByProjectId(approval.scope.projectId)
-      : null;
-    const { approvers, approversAt } = resolveEffectiveApprovers(
-      approval.approvers,
-      occurredAt,
-      scopeRecord,
-    );
+    let approvers: string[];
+    let approversRevision: number | undefined;
+    if (input.scope !== undefined) {
+      const scopeRecord = await this.scopes.lockAndFindByProjectId(
+        input.scope.projectId,
+      );
+      const resolved = resolveEffectiveApprovers(
+        input.approvers,
+        input.scopeRevision!,
+        scopeRecord,
+      );
+      approvers = resolved.approvers;
+      approversRevision = resolved.approversRevision;
+    } else {
+      approvers = [...input.approvers];
+      approversRevision = undefined;
+    }
 
     let hasDecidePermission = false;
-    if (
-      envelope.actor.type === 'user' &&
-      !approvers.includes(envelope.actor.id)
-    ) {
+    if (input.actor.type === 'user' && !approvers.includes(input.actor.id)) {
       hasDecidePermission = await this.authz.hasPermission(
-        envelope.actor.id,
+        input.actor.id,
         APPROVAL_DECIDE_PERMISSION,
       );
     }
 
     const autoApprove = canActorSelfApprove(
-      envelope.actor,
+      input.actor,
       approvers,
       hasDecidePermission,
     );
     const now = this.clock.now();
     const record = buildApprovalRequestRecord({
       id: this.ids.next(),
-      subject: approval.subject,
-      scope: approval.scope,
-      requestedBy: envelope.actor,
-      sourceEventId: envelope.id,
-      source: envelope.source,
+      subject: input.subject,
+      scope: input.scope,
+      requestedBy: input.actor,
+      sourceEventId: input.sourceEventId,
+      source: input.source,
       approvers,
-      approversAt,
+      approversRevision,
       autoApprove,
       now,
     });

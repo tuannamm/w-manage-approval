@@ -10,13 +10,24 @@ import { createServer as createNetServer } from 'node:net';
 import * as path from 'node:path';
 import { Module, type INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { CqrsModule, EventBus } from '@nestjs/cqrs';
+import { CqrsModule } from '@nestjs/cqrs';
 import * as amqp from 'amqplib';
+import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayUnique,
   IsArray,
-  IsNotEmpty,
-  IsOptional,
+  IsDefined,
+  IsInt,
+  IsObject,
   IsString,
+  Matches,
+  MaxLength,
+  Min,
+  ValidateIf,
+  ValidateNested,
+  registerDecorator,
+  type ValidationArguments,
 } from 'class-validator';
 import { createConnection, type Collection, type Connection } from 'mongoose';
 import { RequestContext, type EventActor } from '@lib-infrastructure/core';
@@ -27,20 +38,28 @@ import {
   type MongoReplicaSetHandle,
 } from '@lib-infrastructure/database/testing';
 import {
-  BaseEvent,
+  BaseCommand,
+  CommandBus,
+  CommandPublishModule,
   EventPublishModule,
   INBOX_COLLECTION,
-  IntegrationEvent,
+  OutgoingCommand,
   resetDecoratedIntegrationEvents,
+  resetDecoratedOutgoingCommands,
+  type CommandEnvelope,
   type EventEnvelope,
 } from '@lib-infrastructure/events';
 import type { Page } from '@lib-infrastructure/pagination';
 import {
   RabbitMQModule,
   RabbitMQService,
-  type RmqEvent,
+  type RmqCommand,
 } from '@lib-infrastructure/rabbitmq';
-import type { ApprovalRequestView } from '../src/domain/models/approval-request';
+import {
+  MAX_APPROVAL_APPROVERS,
+  MAX_APPROVAL_LABEL_LENGTH,
+  type ApprovalRequestView,
+} from '../src/domain/models/approval-request';
 
 const docker = (...args: string[]) =>
   execFileSync('docker', args, {
@@ -187,52 +206,92 @@ async function startLocalJwksServer() {
   return { baseUrl, issuer, signToken, close };
 }
 
-class SampleRequestData {
+class SenderSubjectDto {
   @IsString()
-  @IsNotEmpty()
-  subjectType!: string;
+  @Matches(/\S/)
+  type!: string;
 
   @IsString()
-  @IsNotEmpty()
-  subjectId!: string;
+  @Matches(/\S/)
+  id!: string;
 
   @IsString()
-  @IsNotEmpty()
-  subjectLabel!: string;
-
-  @IsOptional()
-  @IsString()
-  @IsNotEmpty()
-  projectId?: string;
-
-  @IsOptional()
-  @IsString()
-  @IsNotEmpty()
-  projectLabel?: string;
-
-  @IsArray()
-  @IsString({ each: true })
-  approvers!: string[];
+  @Matches(/\S/)
+  @MaxLength(MAX_APPROVAL_LABEL_LENGTH)
+  label!: string;
 }
 
-class SampleReassignData {
+class SenderScopeDto {
   @IsString()
-  @IsNotEmpty()
+  @Matches(/\S/)
   projectId!: string;
 
   @IsString()
-  @IsNotEmpty()
-  projectLabel!: string;
+  @Matches(/\S/)
+  @MaxLength(MAX_APPROVAL_LABEL_LENGTH)
+  label!: string;
+}
+
+function IsScopeRevisionForScope(): PropertyDecorator {
+  return (target, propertyKey) => {
+    registerDecorator({
+      name: 'isScopeRevisionForScope',
+      target: target.constructor,
+      propertyName: String(propertyKey),
+      validator: {
+        validate(value: unknown, args: ValidationArguments): boolean {
+          const obj = args.object as { scope?: unknown };
+          if (obj.scope === undefined) return value === undefined;
+          return (
+            typeof value === 'number' && Number.isInteger(value) && value >= 1
+          );
+        },
+      },
+    });
+  };
+}
+
+class SenderCreateApprovalRequestData {
+  @IsDefined()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => SenderSubjectDto)
+  subject!: SenderSubjectDto;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsObject()
+  @ValidateNested()
+  @Type(() => SenderScopeDto)
+  scope?: SenderScopeDto;
+
+  @IsScopeRevisionForScope()
+  scopeRevision?: number;
 
   @IsArray()
+  @ArrayMaxSize(MAX_APPROVAL_APPROVERS)
+  @ArrayUnique()
   @IsString({ each: true })
+  @Matches(/\S/, { each: true })
   approvers!: string[];
 }
 
-class SamplePlainData {
-  @IsString()
-  @IsNotEmpty()
-  note!: string;
+class SenderReassignApproversData {
+  @IsDefined()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => SenderScopeDto)
+  scope!: SenderScopeDto;
+
+  @IsInt()
+  @Min(1)
+  scopeRevision!: number;
+
+  @IsArray()
+  @ArrayMaxSize(MAX_APPROVAL_APPROVERS)
+  @ArrayUnique()
+  @IsString({ each: true })
+  @Matches(/\S/, { each: true })
+  approvers!: string[];
 }
 
 type ActorKey = 'admin' | 'senior' | 'pm' | 'pm2' | 'creator' | 'outsider';
@@ -250,6 +309,7 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
   const exchange = `pm.events.${tag}`;
   const approvalQueue = `w-manage-approval.${tag}`;
   const approvalDlq = `${approvalQueue}.dlq`;
+  const senderQueue = `w-test-sender.${tag}`;
   const observerQueue = `ap4-observer.${tag}`;
   const approvalCollection = `approval_requests_${tag}`;
   const scopeCollection = `approval_scope_approvers_${tag}`;
@@ -291,16 +351,24 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
 
   let publisherApp: INestApplication | undefined;
   let pubUow: UnitOfWork;
-  let pubEventBus: EventBus;
+  let pubCommandBus: CommandBus;
   let pubRabbit: RabbitMQService;
 
   let approvalsCol: Collection;
   let scopesCol: Collection;
   let inboxCol: Collection;
 
-  let SampleRequestEventCtor: new (data: SampleRequestData) => BaseEvent<any>;
-  let SampleReassignEventCtor: new (data: SampleReassignData) => BaseEvent<any>;
-  let SamplePlainEventCtor: new (data: SamplePlainData) => BaseEvent<any>;
+  let TestCreateApprovalRequestCommandCtor: new (data: {
+    subject: { type: string; id: string; label: string };
+    scope?: { projectId: string; label: string };
+    scopeRevision?: number;
+    approvers: string[];
+  }) => BaseCommand<any>;
+  let TestReassignApproversCommandCtor: new (data: {
+    scope: { projectId: string; label: string };
+    scopeRevision: number;
+    approvers: string[];
+  }) => BaseCommand<any>;
 
   async function httpRequest<T = any>(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
@@ -322,14 +390,14 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     return { statusCode: res.statusCode, body, requestId };
   }
 
-  async function publishViaOutbox(
+  async function sendViaOutbox(
     actor: EventActor,
-    buildEvent: () => BaseEvent<any>,
+    buildCommand: () => BaseCommand<any>,
     requestId = `pub-${randomUUID()}`,
   ): Promise<void> {
     await RequestContext.run({ requestId, actor }, () =>
       pubUow.run(async () => {
-        pubEventBus.publish(buildEvent());
+        pubCommandBus.send(buildCommand());
       }),
     );
   }
@@ -547,28 +615,6 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
         'workers ready & registered in service-discovery',
       );
 
-      // Manual operator bindings on w-manage-approval queue (AP-D6: queue does not auto-bind)
-      await amqpChannel.bindQueue(
-        approvalQueue,
-        exchange,
-        'sample_timesheet.submitted',
-      );
-      await amqpChannel.bindQueue(
-        approvalQueue,
-        exchange,
-        'sample_project.pm_changed',
-      );
-      await amqpChannel.bindQueue(
-        approvalQueue,
-        exchange,
-        'sample_plain.noted',
-      );
-      await amqpChannel.bindQueue(
-        approvalQueue,
-        exchange,
-        'sample_malformed.bad_approval',
-      );
-
       // 5. Real api-gateway wired to real service-discovery + w-authorization + w-manage-approval
       const { buildGateway } = gatewayRequire('./dist/gateway/bootstrap.js');
       const { createGatewayApp } = gatewayRequire('./dist/create-app.js');
@@ -627,55 +673,31 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
         expect(res.statusCode).toBe(200);
       }
 
-      // 6. Test publisher Nest app publishing sample events via real Outbox
+      // 6. Test sender Nest app publishing commands via CommandBus + real Outbox
       resetDecoratedIntegrationEvents();
+      resetDecoratedOutgoingCommands();
 
-      @IntegrationEvent({
-        type: 'sample_timesheet',
-        action: 'submitted',
+      @OutgoingCommand({
+        target: 'w-manage-approval',
+        pattern: 'approval.create_request',
         version: 1,
-        data: SampleRequestData,
-        approval: (d: SampleRequestData) => ({
-          intent: 'request',
-          subject: {
-            type: d.subjectType,
-            id: d.subjectId,
-            label: d.subjectLabel,
-          },
-          ...(d.projectId && d.projectLabel
-            ? { scope: { projectId: d.projectId, label: d.projectLabel } }
-            : {}),
-          approvers: d.approvers,
-        }),
+        data: SenderCreateApprovalRequestData,
       })
-      class SampleRequestEvent extends BaseEvent<SampleRequestData> {}
+      class TestCreateApprovalRequestCommand extends BaseCommand<SenderCreateApprovalRequestData> {}
 
-      @IntegrationEvent({
-        type: 'sample_project',
-        action: 'pm_changed',
+      @OutgoingCommand({
+        target: 'w-manage-approval',
+        pattern: 'approval.reassign_approvers',
         version: 1,
-        data: SampleReassignData,
-        approval: (d: SampleReassignData) => ({
-          intent: 'reassign',
-          scope: { projectId: d.projectId, label: d.projectLabel },
-          approvers: d.approvers,
-        }),
+        data: SenderReassignApproversData,
       })
-      class SampleReassignEvent extends BaseEvent<SampleReassignData> {}
+      class TestReassignApproversCommand extends BaseCommand<SenderReassignApproversData> {}
 
-      @IntegrationEvent({
-        type: 'sample_plain',
-        action: 'noted',
-        version: 1,
-        data: SamplePlainData,
-      })
-      class SamplePlainEvent extends BaseEvent<SamplePlainData> {}
+      TestCreateApprovalRequestCommandCtor = TestCreateApprovalRequestCommand;
+      TestReassignApproversCommandCtor = TestReassignApproversCommand;
 
-      SampleRequestEventCtor = SampleRequestEvent;
-      SampleReassignEventCtor = SampleReassignEvent;
-      SamplePlainEventCtor = SamplePlainEvent;
-
-      process.env.SERVICE_NAME = `w-test-publisher-${tag}`;
+      process.env.SERVICE_NAME = `w-test-sender-${tag}`;
+      process.env.RABBITMQ_COMMAND_TARGETS = `w-manage-approval=${approvalQueue}`;
 
       @Module({
         imports: [
@@ -683,7 +705,7 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
           DatabaseModule.forRoot({ uri: publisherMongoUri }),
           RabbitMQModule.forRoot({
             uri: rabbitUri,
-            queue: `w-test-publisher.${tag}`,
+            queue: senderQueue,
             exchange,
             retryDelaysMs: [],
           }),
@@ -691,23 +713,23 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
             exchange,
             relay: { intervalMs: 40, batchSize: 10, leaseMs: 5000 },
           }),
-          EventPublishModule.forFeature([
-            SampleRequestEvent,
-            SampleReassignEvent,
-            SamplePlainEvent,
+          CommandPublishModule.forFeature([
+            TestCreateApprovalRequestCommand,
+            TestReassignApproversCommand,
           ]),
         ],
       })
-      class TestPublisherApp {}
+      class TestSenderApp {}
 
-      publisherApp = await NestFactory.create(TestPublisherApp, {
+      publisherApp = await NestFactory.create(TestSenderApp, {
         logger: false,
         abortOnError: false,
       });
       await publisherApp.init();
       pubUow = publisherApp.get(UnitOfWork);
-      pubEventBus = publisherApp.get(EventBus);
+      pubCommandBus = publisherApp.get(CommandBus);
       pubRabbit = publisherApp.get(RabbitMQService);
+      delete process.env.RABBITMQ_COMMAND_TARGETS;
     } catch (error) {
       throw new Error(
         `AP4 E2E beforeAll failed: ${error instanceof Error ? error.message : String(error)}\n${formatServiceDiagnostics()}`,
@@ -723,6 +745,7 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
       }
     }
     Object.assign(process.env, savedEnv);
+    resetDecoratedOutgoingCommands();
     resetDecoratedIntegrationEvents();
 
     await publisherApp?.close().catch(() => undefined);
@@ -743,6 +766,13 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
       await Promise.race([
         (async () => {
           await amqpChannel?.deleteQueue(observerQueue).catch(() => undefined);
+          await amqpChannel?.deleteQueue(senderQueue).catch(() => undefined);
+          await amqpChannel
+            ?.deleteQueue(`${senderQueue}.dlq`)
+            .catch(() => undefined);
+          await amqpChannel
+            ?.deleteExchange(`${senderQueue}.dlx`)
+            .catch(() => undefined);
           await amqpChannel?.deleteQueue(approvalQueue).catch(() => undefined);
           await amqpChannel?.deleteQueue(approvalDlq).catch(() => undefined);
           await amqpChannel
@@ -790,15 +820,20 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
       const subjectId = `ts-s1-${randomUUID().slice(0, 8)}`;
       const projectId = `proj-s1-${randomUUID().slice(0, 8)}`;
 
-      await publishViaOutbox(
+      await sendViaOutbox(
         { type: 'user', id: actorIds.creator },
         () =>
-          new SampleRequestEventCtor({
-            subjectType: 'timesheet',
-            subjectId,
-            subjectLabel: 'Timesheet Week 49',
-            projectId,
-            projectLabel: 'Project Alpha',
+          new TestCreateApprovalRequestCommandCtor({
+            subject: {
+              type: 'timesheet',
+              id: subjectId,
+              label: 'Timesheet Week 49',
+            },
+            scope: {
+              projectId,
+              label: 'Project Alpha',
+            },
+            scopeRevision: 1,
             approvers: [actorIds.pm],
           }),
       );
@@ -875,15 +910,20 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
       const subjectId = `ts-s2-${randomUUID().slice(0, 8)}`;
       const projectId = `proj-s2-${randomUUID().slice(0, 8)}`;
 
-      await publishViaOutbox(
+      await sendViaOutbox(
         { type: 'user', id: actorIds.creator },
         () =>
-          new SampleRequestEventCtor({
-            subjectType: 'timesheet',
-            subjectId,
-            subjectLabel: 'Timesheet Week 50',
-            projectId,
-            projectLabel: 'Project Beta',
+          new TestCreateApprovalRequestCommandCtor({
+            subject: {
+              type: 'timesheet',
+              id: subjectId,
+              label: 'Timesheet Week 50',
+            },
+            scope: {
+              projectId,
+              label: 'Project Beta',
+            },
+            scopeRevision: 1,
             approvers: [actorIds.pm],
           }),
       );
@@ -963,13 +1003,15 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     async () => {
       const subjectId = `ts-s3-${randomUUID().slice(0, 8)}`;
 
-      await publishViaOutbox(
+      await sendViaOutbox(
         { type: 'user', id: actorIds.creator },
         () =>
-          new SampleRequestEventCtor({
-            subjectType: 'timesheet',
-            subjectId,
-            subjectLabel: 'Concurrent Timesheet',
+          new TestCreateApprovalRequestCommandCtor({
+            subject: {
+              type: 'timesheet',
+              id: subjectId,
+              label: 'Concurrent Timesheet',
+            },
             approvers: [actorIds.pm],
           }),
       );
@@ -1023,13 +1065,15 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
       // 4a. Creator is in approvers
       const subPm = `ts-s4-pm-${randomUUID().slice(0, 8)}`;
       const corrPm = `corr-s4-pm-${randomUUID()}`;
-      await publishViaOutbox(
+      await sendViaOutbox(
         { type: 'user', id: actorIds.pm },
         () =>
-          new SampleRequestEventCtor({
-            subjectType: 'timesheet',
-            subjectId: subPm,
-            subjectLabel: 'PM Own Timesheet',
+          new TestCreateApprovalRequestCommandCtor({
+            subject: {
+              type: 'timesheet',
+              id: subPm,
+              label: 'PM Own Timesheet',
+            },
             approvers: [actorIds.pm],
           }),
         corrPm,
@@ -1062,13 +1106,15 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     // 4b. Creator is senior-manager (NOT in approvers=[pm]) -> w-manage-approval calls real w-authorization RPC
     const subSenior = `ts-s4-sm-${randomUUID().slice(0, 8)}`;
     const corrSenior = `corr-s4-sm-${randomUUID()}`;
-    await publishViaOutbox(
+    await sendViaOutbox(
       { type: 'user', id: actorIds.senior },
       () =>
-        new SampleRequestEventCtor({
-          subjectType: 'timesheet',
-          subjectId: subSenior,
-          subjectLabel: 'Senior Own Timesheet',
+        new TestCreateApprovalRequestCommandCtor({
+          subject: {
+            type: 'timesheet',
+            id: subSenior,
+            label: 'Senior Own Timesheet',
+          },
           approvers: [actorIds.pm],
         }),
       corrSenior,
@@ -1117,15 +1163,20 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
       const proj1 = `proj-s5a-${randomUUID().slice(0, 8)}`;
       const sub1 = `ts-s5a-${randomUUID().slice(0, 8)}`;
 
-      await publishViaOutbox(
+      await sendViaOutbox(
         { type: 'user', id: actorIds.creator },
         () =>
-          new SampleRequestEventCtor({
-            subjectType: 'timesheet',
-            subjectId: sub1,
-            subjectLabel: 'Reassignable Timesheet',
-            projectId: proj1,
-            projectLabel: 'Project Reassign',
+          new TestCreateApprovalRequestCommandCtor({
+            subject: {
+              type: 'timesheet',
+              id: sub1,
+              label: 'Reassignable Timesheet',
+            },
+            scope: {
+              projectId: proj1,
+              label: 'Project Reassign',
+            },
+            scopeRevision: 1,
             approvers: [actorIds.pm],
           }),
       );
@@ -1140,12 +1191,15 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     });
 
     // Reassign PM -> PM2 via outbox
-    await publishViaOutbox(
+    await sendViaOutbox(
       { type: 'user', id: actorIds.admin },
       () =>
-        new SampleReassignEventCtor({
-          projectId: proj1,
-          projectLabel: 'Project Reassign',
+        new TestReassignApproversCommandCtor({
+          scope: {
+            projectId: proj1,
+            label: 'Project Reassign',
+          },
+          scopeRevision: 2,
           approvers: [actorIds.pm2],
         }),
     );
@@ -1194,40 +1248,42 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     const olderRequestOccurredAt = new Date(Date.now() - 60_000).toISOString();
 
     // Newer reassign published via outbox (occurredAt = now) arrives FIRST
-    await publishViaOutbox(
+    await sendViaOutbox(
       { type: 'user', id: actorIds.admin },
       () =>
-        new SampleReassignEventCtor({
-          projectId: projOoo,
-          projectLabel: 'Project OutOfOrder',
+        new TestReassignApproversCommandCtor({
+          scope: {
+            projectId: projOoo,
+            label: 'Project OutOfOrder',
+          },
+          scopeRevision: 2,
           approvers: [actorIds.pm2],
         }),
     );
     await until(async () => scopesCol.findOne({ _id: projOoo as any }));
 
     // Older request (occurredAt = now - 60s, approvers=[pm]) arrives AFTER
-    const olderEvent: RmqEvent = {
+    const olderCmd: RmqCommand = {
       id: randomUUID(),
-      type: 'sample_timesheet',
-      action: 'submitted',
+      pattern: 'approval.create_request',
       version: 1,
-      source: `w-test-publisher-${tag}`,
+      source: `w-test-sender-${tag}`,
+      target: 'w-manage-approval',
       occurredAt: olderRequestOccurredAt,
       correlationId: `corr-ooo-${randomUUID()}`,
       actor: { type: 'user', id: actorIds.creator },
-      approval: {
-        intent: 'request',
+      data: {
         subject: {
           type: 'timesheet',
           id: subOoo,
           label: 'Delayed Timesheet',
         },
         scope: { projectId: projOoo, label: 'Project OutOfOrder' },
+        scopeRevision: 1,
         approvers: [actorIds.pm],
       },
-      data: { subjectId: subOoo },
     };
-    await pubRabbit.publishEvent(olderEvent, { exchange });
+    await pubRabbit.publishCommand(olderCmd, { queue: approvalQueue });
 
     // PM2 (from newer reassign) receives it, NOT old PM
     const oooReq = await until(async () => {
@@ -1267,13 +1323,15 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     async () => {
       // 6a. Duplicate delivery of exact same event (auto-approved) -> 1 request, 1 result event
       const subAutoDup = `ts-s6-dup-${randomUUID().slice(0, 8)}`;
-      await publishViaOutbox(
+      await sendViaOutbox(
         { type: 'user', id: actorIds.pm },
         () =>
-          new SampleRequestEventCtor({
-            subjectType: 'timesheet',
-            subjectId: subAutoDup,
-            subjectLabel: 'Auto Dedup Timesheet',
+          new TestCreateApprovalRequestCommandCtor({
+            subject: {
+              type: 'timesheet',
+              id: subAutoDup,
+              label: 'Auto Dedup Timesheet',
+            },
             approvers: [actorIds.pm],
           }),
       );
@@ -1286,18 +1344,17 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     );
     expect(firstReq.statusCode).toBe(200);
 
-    // Redeliver exact same eventId
-    const redelivered: RmqEvent = {
+    // Redeliver exact same commandId
+    const redelivered: RmqCommand = {
       id: firstReq.body.sourceEventId,
-      type: 'sample_timesheet',
-      action: 'submitted',
+      pattern: 'approval.create_request',
       version: 1,
       source: firstReq.body.source,
+      target: 'w-manage-approval',
       occurredAt: new Date().toISOString(),
       correlationId: firstEvt.correlationId,
       actor: { type: 'user', id: actorIds.pm },
-      approval: {
-        intent: 'request',
+      data: {
         subject: {
           type: 'timesheet',
           id: subAutoDup,
@@ -1305,9 +1362,8 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
         },
         approvers: [actorIds.pm],
       },
-      data: { subjectId: subAutoDup },
     };
-    await pubRabbit.publishEvent(redelivered, { exchange });
+    await pubRabbit.publishCommand(redelivered, { queue: approvalQueue });
     await delay(650);
 
     const allAfterDup = await httpRequest<Page<ApprovalRequestView>>(
@@ -1322,13 +1378,15 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
 
     // 6b. Repeated request while pending -> ignored; after decision -> new round
     const subRound = `ts-s6-round-${randomUUID().slice(0, 8)}`;
-    await publishViaOutbox(
+    await sendViaOutbox(
       { type: 'user', id: actorIds.creator },
       () =>
-        new SampleRequestEventCtor({
-          subjectType: 'timesheet',
-          subjectId: subRound,
-          subjectLabel: 'Round 1',
+        new TestCreateApprovalRequestCommandCtor({
+          subject: {
+            type: 'timesheet',
+            id: subRound,
+            label: 'Round 1',
+          },
           approvers: [actorIds.pm],
         }),
     );
@@ -1343,14 +1401,16 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     });
     const inboxBeforeRepeat = await inboxCol.countDocuments();
 
-    // Publish another event for the SAME subject while pending
-    await publishViaOutbox(
+    // Send another command for the SAME subject while pending
+    await sendViaOutbox(
       { type: 'user', id: actorIds.creator },
       () =>
-        new SampleRequestEventCtor({
-          subjectType: 'timesheet',
-          subjectId: subRound,
-          subjectLabel: 'Round 1 duplicate while pending',
+        new TestCreateApprovalRequestCommandCtor({
+          subject: {
+            type: 'timesheet',
+            id: subRound,
+            label: 'Round 1 duplicate while pending',
+          },
           approvers: [actorIds.pm],
         }),
     );
@@ -1383,13 +1443,15 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     expect(rejectedEvt.data.requestId).toBe(round1.id);
 
     // Resubmit same subject -> creates new round 2 (pending)
-    await publishViaOutbox(
+    await sendViaOutbox(
       { type: 'user', id: actorIds.creator },
       () =>
-        new SampleRequestEventCtor({
-          subjectType: 'timesheet',
-          subjectId: subRound,
-          subjectLabel: 'Round 2',
+        new TestCreateApprovalRequestCommandCtor({
+          subject: {
+            type: 'timesheet',
+            id: subRound,
+            label: 'Round 2',
+          },
           approvers: [actorIds.pm],
         }),
     );
@@ -1422,69 +1484,142 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
   );
 
   it(
-    '7. event without approval block is ignored and acked; malformed approval block goes to w-manage-approval DLQ (non-retryable)',
+    '7. malformed command data, unsupported version, and unregistered pattern go to w-manage-approval DLQ immediately (non-retryable)',
     async () => {
-      // 7a. Event without approval block -> ignored and acked
-      await publishViaOutbox(
-        { type: 'user', id: actorIds.creator },
-        () => new SamplePlainEventCtor({ note: 'Just an ordinary event' }),
+      const parseDlqEnvelope = (dlqMsg: amqp.GetMessage): CommandEnvelope => {
+        const rawDlq = JSON.parse(dlqMsg.content.toString('utf8')) as {
+          pattern?: string;
+          data?: CommandEnvelope;
+        } & CommandEnvelope;
+        return rawDlq.pattern && rawDlq.data ? rawDlq.data : rawDlq;
+      };
+
+      // 7a. Malformed command DTO -> DLQ immediately (non-retryable)
+      const badDataId = randomUUID();
+      const badCmd: RmqCommand = {
+        id: badDataId,
+        pattern: 'approval.create_request',
+        version: 1,
+        source: `w-test-sender-${tag}`,
+        target: 'w-manage-approval',
+        occurredAt: new Date().toISOString(),
+        correlationId: `corr-bad-${badDataId}`,
+        actor: { type: 'user', id: actorIds.creator },
+        data: {
+          subject: { type: 'timesheet', id: '', label: 'Broken subject id' },
+          approvers: [actorIds.pm],
+        },
+      };
+      const sentAt = Date.now();
+      await pubRabbit.publishCommand(badCmd, { queue: approvalQueue });
+
+      const dlqMsg = await until(
+        async () => amqpChannel!.get(approvalDlq, { noAck: true }),
+        10_000,
+        'malformed command routed to DLQ',
+      );
+      const elapsedMs = Date.now() - sentAt;
+      const dlqEnvelope = parseDlqEnvelope(dlqMsg);
+
+      expect(dlqEnvelope.id).toBe(badDataId);
+      // Non-retryable: RabbitMQ server marks x-failure-reason='non-retryable' with 0 retries
+      expect(dlqMsg.properties.headers?.['x-failure-reason']).toBe(
+        'non-retryable',
+      );
+      const retryHeader =
+        dlqMsg.properties.headers?.['x-retry-count'] ??
+        dlqMsg.properties.headers?.['x-retry-attempt'];
+      expect(retryHeader ?? 0).toBe(0);
+      // Should not wait through retry delays (150ms + 300ms = 450ms) on retryable path
+      expect(elapsedMs).toBeLessThan(3000);
+      expect(await approvalsCol.countDocuments()).toBe(0);
+      expect(await inboxCol.findOne({ eventId: badDataId })).toBeNull();
+
+      // 7b. Wrong command version -> DLQ immediately (non-retryable)
+      const wrongVersionId = randomUUID();
+      const wrongVersionAt = Date.now();
+      await pubRabbit.publishCommand(
+        {
+          id: wrongVersionId,
+          pattern: 'approval.create_request',
+          version: 2,
+          source: `w-test-sender-${tag}`,
+          target: 'w-manage-approval',
+          occurredAt: new Date().toISOString(),
+          correlationId: `corr-ver-${wrongVersionId}`,
+          actor: { type: 'user', id: actorIds.creator },
+          data: {
+            subject: {
+              type: 'timesheet',
+              id: `ts-bad-ver-${randomUUID().slice(0, 6)}`,
+              label: 'Wrong version',
+            },
+            approvers: [actorIds.pm],
+          },
+        },
+        { queue: approvalQueue },
       );
 
-    await until(
-      async () =>
-        inboxCol.findOne({ routingKey: 'sample_plain.noted' }),
-      15_000,
-      'plain event acked in inbox',
-    );
-    expect(await approvalsCol.countDocuments()).toBe(0);
-    expect(await amqpChannel!.get(approvalDlq, { noAck: true })).toBe(false);
+      const wrongVersionDlq = await until(
+        async () => amqpChannel!.get(approvalDlq, { noAck: true }),
+        10_000,
+        'wrong version command routed to DLQ',
+      );
+      expect(parseDlqEnvelope(wrongVersionDlq).id).toBe(wrongVersionId);
+      expect(wrongVersionDlq.properties.headers?.['x-failure-reason']).toBe(
+        'non-retryable',
+      );
+      expect(
+        wrongVersionDlq.properties.headers?.['x-retry-count'] ??
+          wrongVersionDlq.properties.headers?.['x-retry-attempt'] ??
+          0,
+      ).toBe(0);
+      expect(Date.now() - wrongVersionAt).toBeLessThan(3000);
+      expect(await approvalsCol.countDocuments()).toBe(0);
+      expect(await inboxCol.findOne({ eventId: wrongVersionId })).toBeNull();
 
-    // 7b. Malformed approval block -> DLQ (non-retryable)
-    const badEventId = randomUUID();
-    const badEvent: RmqEvent = {
-      id: badEventId,
-      type: 'sample_malformed',
-      action: 'bad_approval',
-      version: 1,
-      source: `w-test-publisher-${tag}`,
-      occurredAt: new Date().toISOString(),
-      correlationId: `corr-bad-${badEventId}`,
-      actor: { type: 'user', id: actorIds.creator },
-      approval: {
-        intent: 'request',
-        subject: { type: 'timesheet', id: '', label: 'Broken subject id' },
-        approvers: [actorIds.pm],
-      } as any,
-      data: { invalid: true },
-    };
-    const sentAt = Date.now();
-    await pubRabbit.publishEvent(badEvent, { exchange });
+      // 7c. Unregistered command pattern -> DLQ immediately (invalid-command)
+      const unknownPatternId = randomUUID();
+      const unknownAt = Date.now();
+      await pubRabbit.publishCommand(
+        {
+          id: unknownPatternId,
+          pattern: 'approval.unknown_action',
+          version: 1,
+          source: `w-test-sender-${tag}`,
+          target: 'w-manage-approval',
+          occurredAt: new Date().toISOString(),
+          correlationId: `corr-unknown-${unknownPatternId}`,
+          actor: { type: 'user', id: actorIds.creator },
+          data: {
+            subject: {
+              type: 'timesheet',
+              id: `ts-unknown-${randomUUID().slice(0, 6)}`,
+              label: 'Unknown pattern',
+            },
+            approvers: [actorIds.pm],
+          },
+        },
+        { queue: approvalQueue },
+      );
 
-    const dlqMsg = await until(
-      async () => amqpChannel!.get(approvalDlq, { noAck: true }),
-      10_000,
-      'malformed approval routed to DLQ',
-    );
-    const elapsedMs = Date.now() - sentAt;
-    const rawDlq = JSON.parse(dlqMsg.content.toString('utf8')) as {
-      pattern?: string;
-      data?: EventEnvelope;
-    } & EventEnvelope;
-    const dlqEnvelope = rawDlq.pattern && rawDlq.data ? rawDlq.data : rawDlq;
-
-    expect(dlqEnvelope.id).toBe(badEventId);
-    // Non-retryable: RabbitMQ server marks x-failure-reason='non-retryable' with 0 retries
-    expect(dlqMsg.properties.headers?.['x-failure-reason']).toBe(
-      'non-retryable',
-    );
-    const retryHeader =
-      dlqMsg.properties.headers?.['x-retry-count'] ??
-      dlqMsg.properties.headers?.['x-retry-attempt'];
-    expect(retryHeader ?? 0).toBe(0);
-    // Should not wait through retry delays (150ms + 300ms = 450ms) on retryable path
-    expect(elapsedMs).toBeLessThan(3000);
-    expect(await approvalsCol.countDocuments()).toBe(0);
-    expect(await inboxCol.findOne({ eventId: badEventId })).toBeNull();
+      const unknownDlq = await until(
+        async () => amqpChannel!.get(approvalDlq, { noAck: true }),
+        10_000,
+        'unregistered command pattern routed to DLQ',
+      );
+      expect(parseDlqEnvelope(unknownDlq).id).toBe(unknownPatternId);
+      expect(unknownDlq.properties.headers?.['x-failure-reason']).toBe(
+        'invalid-command',
+      );
+      expect(
+        unknownDlq.properties.headers?.['x-retry-count'] ??
+          unknownDlq.properties.headers?.['x-retry-attempt'] ??
+          0,
+      ).toBe(0);
+      expect(Date.now() - unknownAt).toBeLessThan(3000);
+      expect(await approvalsCol.countDocuments()).toBe(0);
+      expect(await inboxCol.findOne({ eventId: unknownPatternId })).toBeNull();
     },
     30_000,
   );
@@ -1494,13 +1629,15 @@ describe('w-manage-approval E2E (8 mandatory scenarios via real api-gateway + w-
     async () => {
       const subjectId = `ts-s8-${randomUUID().slice(0, 8)}`;
 
-      await publishViaOutbox(
+      await sendViaOutbox(
         { type: 'user', id: actorIds.creator },
         () =>
-          new SampleRequestEventCtor({
-            subjectType: 'timesheet',
-            subjectId,
-            subjectLabel: 'Admin Read-Only Check',
+          new TestCreateApprovalRequestCommandCtor({
+            subject: {
+              type: 'timesheet',
+              id: subjectId,
+              label: 'Admin Read-Only Check',
+            },
             approvers: [actorIds.pm],
           }),
       );

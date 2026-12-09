@@ -34,7 +34,7 @@ function makePending(
     sourceEventId: 'evt-1',
     source: 'w-resource-management',
     approvers: ['u-pm'],
-    approversAt: ts,
+    approversRevision: 1,
     status: 'pending',
     createdAt: ts,
     updatedAt: ts,

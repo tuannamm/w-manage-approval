@@ -8,7 +8,7 @@ import {
 import { createServer as createNetServer } from 'node:net';
 import { Controller, Module, type INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { CqrsModule, EventBus } from '@nestjs/cqrs';
+import { CqrsModule } from '@nestjs/cqrs';
 import {
   ClientProxyFactory,
   MessagePattern,
@@ -18,15 +18,27 @@ import {
   type MicroserviceOptions,
 } from '@nestjs/microservices';
 import * as amqp from 'amqplib';
+import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayUnique,
   IsArray,
-  IsNotEmpty,
+  IsDefined,
+  IsInt,
+  IsObject,
   IsOptional,
   IsString,
+  Matches,
+  MaxLength,
+  Min,
+  ValidateIf,
+  ValidateNested,
+  registerDecorator,
+  type ValidationArguments,
 } from 'class-validator';
 import type { Collection, Connection } from 'mongoose';
 import { firstValueFrom } from 'rxjs';
-import { RequestContext } from '@lib-infrastructure/core';
+import { RequestContext, type EventActor } from '@lib-infrastructure/core';
 import {
   DatabaseModule,
   UnitOfWork,
@@ -38,25 +50,31 @@ import {
   type MongoReplicaSetHandle,
 } from '@lib-infrastructure/database/testing';
 import {
-  BaseEvent,
+  BaseCommand,
+  CommandBus,
+  CommandPublishModule,
   EventPublishModule,
   INBOX_COLLECTION,
-  IntegrationEvent,
   OUTBOX_COLLECTION,
+  OutgoingCommand,
   resetDecoratedIntegrationEvents,
+  resetDecoratedOutgoingCommands,
   type EventEnvelope,
+  type OutboxRecord,
 } from '@lib-infrastructure/events';
 import type { Page } from '@lib-infrastructure/pagination';
 import {
   RabbitMQModule,
   RabbitMQService,
   startRabbitMQ,
-  type RmqEvent,
+  type RmqCommand,
 } from '@lib-infrastructure/rabbitmq';
 import { AppModule } from '../src/app.module';
 import {
   APPROVAL_DECIDE_PERMISSION,
   APPROVAL_READ_ALL_PERMISSION,
+  MAX_APPROVAL_APPROVERS,
+  MAX_APPROVAL_LABEL_LENGTH,
   type ApprovalRequestView,
 } from '../src/domain/models/approval-request';
 import {
@@ -125,6 +143,98 @@ function gatewayPayload(
   };
 }
 
+class SenderSubjectDto {
+  @IsString()
+  @Matches(/\S/)
+  type!: string;
+
+  @IsString()
+  @Matches(/\S/)
+  id!: string;
+
+  @IsString()
+  @Matches(/\S/)
+  @MaxLength(MAX_APPROVAL_LABEL_LENGTH)
+  label!: string;
+}
+
+class SenderScopeDto {
+  @IsString()
+  @Matches(/\S/)
+  projectId!: string;
+
+  @IsString()
+  @Matches(/\S/)
+  @MaxLength(MAX_APPROVAL_LABEL_LENGTH)
+  label!: string;
+}
+
+function IsScopeRevisionForScope(): PropertyDecorator {
+  return (target, propertyKey) => {
+    registerDecorator({
+      name: 'isScopeRevisionForScope',
+      target: target.constructor,
+      propertyName: String(propertyKey),
+      validator: {
+        validate(value: unknown, args: ValidationArguments): boolean {
+          const obj = args.object as { scope?: unknown };
+          if (obj.scope === undefined) return value === undefined;
+          return (
+            typeof value === 'number' && Number.isInteger(value) && value >= 1
+          );
+        },
+      },
+    });
+  };
+}
+
+class SenderCreateApprovalRequestData {
+  @IsDefined()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => SenderSubjectDto)
+  subject!: SenderSubjectDto;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsObject()
+  @ValidateNested()
+  @Type(() => SenderScopeDto)
+  scope?: SenderScopeDto;
+
+  @IsScopeRevisionForScope()
+  scopeRevision?: number;
+
+  @IsArray()
+  @ArrayMaxSize(MAX_APPROVAL_APPROVERS)
+  @ArrayUnique()
+  @IsString({ each: true })
+  @Matches(/\S/, { each: true })
+  approvers!: string[];
+
+  @IsOptional()
+  @IsString()
+  extraSenderField?: string;
+}
+
+class SenderReassignApproversData {
+  @IsDefined()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => SenderScopeDto)
+  scope!: SenderScopeDto;
+
+  @IsInt()
+  @Min(1)
+  scopeRevision!: number;
+
+  @IsArray()
+  @ArrayMaxSize(MAX_APPROVAL_APPROVERS)
+  @ArrayUnique()
+  @IsString({ each: true })
+  @Matches(/\S/, { each: true })
+  approvers!: string[];
+}
+
 describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
   const savedEnv = { ...process.env };
   const suffix = randomUUID().slice(0, 8);
@@ -134,6 +244,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
   const queue = `w-manage-approval.${tag}`;
   const dlx = `${queue}.dlx`;
   const dlq = `${queue}.dlq`;
+  const senderQueue = `w-test-sender.${tag}`;
   const observerQueue = `approval-observer.${tag}`;
   const approvalCollection = `approval_requests_${tag}`;
   const scopeCollection = `approval_scope_approvers_${tag}`;
@@ -149,34 +260,32 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
   let registryServer: HttpServer | undefined;
   let authzApp: INestApplication | undefined;
   let approvalApp: INestApplication | undefined;
-  let publisherApp: INestApplication | undefined;
+  let senderApp: INestApplication | undefined;
   let rpcClient: ClientProxy | undefined;
 
   let approvalRabbit: RabbitMQService;
-  let pubUow: UnitOfWork;
-  let pubEventBus: EventBus;
+  let senderUow: UnitOfWork;
+  let senderCommandBus: CommandBus;
+  let senderOutbox: Collection<OutboxRecord>;
   let approvalConn: Connection;
   let approvals: Collection;
   let scopes: Collection;
   let inbox: Collection;
   let outbox: Collection;
 
-  let SampleRequestEventCtor: new (data: {
-    subjectType: string;
-    subjectId: string;
-    subjectLabel: string;
-    projectId?: string;
-    projectLabel?: string;
+  let TestCreateApprovalRequestCommandCtor: new (data: {
+    subject: { type: string; id: string; label: string };
+    scope?: { projectId: string; label: string };
+    scopeRevision?: number;
     approvers: string[];
-  }) => BaseEvent<any>;
+    extraSenderField?: string;
+  }) => BaseCommand<SenderCreateApprovalRequestData>;
 
-  let SampleReassignEventCtor: new (data: {
-    projectId: string;
-    projectLabel: string;
+  let TestReassignApproversCommandCtor: new (data: {
+    scope: { projectId: string; label: string };
+    scopeRevision: number;
     approvers: string[];
-  }) => BaseEvent<any>;
-
-  let SamplePlainEventCtor: new (data: { note: string }) => BaseEvent<any>;
+  }) => BaseCommand<SenderReassignApproversData>;
 
   const rpc = <T>(pattern: string, payload: Record<string, unknown>) =>
     firstValueFrom(rpcClient!.send<T>(pattern, payload));
@@ -202,6 +311,27 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       return (parsed.pattern && parsed.data ? parsed.data : parsed) as EventEnvelope;
     }, timeoutMs);
 
+  async function sendCommand<T extends BaseCommand<any>>(
+    actor: EventActor,
+    buildCmd: () => T,
+    requestId = `corr-${randomUUID()}`,
+  ): Promise<T> {
+    let sent!: T;
+    const prevService = process.env.SERVICE_NAME;
+    process.env.SERVICE_NAME = 'w-test-sender';
+    try {
+      await RequestContext.run({ requestId, actor }, () =>
+        senderUow.run(async () => {
+          sent = buildCmd();
+          senderCommandBus.send(sent);
+        }),
+      );
+    } finally {
+      process.env.SERVICE_NAME = prevService;
+    }
+    return sent;
+  }
+
   beforeAll(async () => {
     mongoHandle = await startMongoReplicaSet({ label: tag });
     try {
@@ -212,6 +342,10 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     const mongoUri = withDatabaseName(
       mongoHandle.uri,
       'approval_integration',
+    );
+    const senderMongoUri = withDatabaseName(
+      mongoHandle.uri,
+      'approval_sender_integration',
     );
 
     rabbitContainer = docker(
@@ -345,6 +479,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     const registryUrl = `http://127.0.0.1:${registryPort}`;
 
     // 1. Boot w-manage-approval FIRST while only its @IntegrationEvent classes are decorated.
+    resetDecoratedOutgoingCommands();
     const approvalPort = await freePort();
     process.env.SERVICE_NAME = 'w-manage-approval';
     process.env.PORT = String(approvalPort);
@@ -416,82 +551,39 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       'approval_request.rejected',
     );
 
-    // 2. Boot a separate test publisher app with its own @IntegrationEvent outbox.
+    // 2. Boot a separate test sender app publishing commands via CommandBus + outbox.
     resetDecoratedIntegrationEvents();
+    resetDecoratedOutgoingCommands();
 
-    class SampleRequestData {
-      @IsString() @IsNotEmpty() subjectType!: string;
-      @IsString() @IsNotEmpty() subjectId!: string;
-      @IsString() @IsNotEmpty() subjectLabel!: string;
-      @IsOptional() @IsString() @IsNotEmpty() projectId?: string;
-      @IsOptional() @IsString() @IsNotEmpty() projectLabel?: string;
-      @IsArray() @IsString({ each: true }) approvers!: string[];
-    }
-
-    @IntegrationEvent({
-      type: 'timesheet',
-      action: 'submitted',
+    @OutgoingCommand({
+      target: 'w-manage-approval',
+      pattern: 'approval.create_request',
       version: 1,
-      data: SampleRequestData,
-      approval: (d) => ({
-        intent: 'request',
-        subject: {
-          type: d.subjectType,
-          id: d.subjectId,
-          label: d.subjectLabel,
-        },
-        ...(d.projectId && d.projectLabel
-          ? { scope: { projectId: d.projectId, label: d.projectLabel } }
-          : {}),
-        approvers: d.approvers,
-      }),
+      data: SenderCreateApprovalRequestData,
     })
-    class SampleRequestEvent extends BaseEvent<SampleRequestData> {}
+    class TestCreateApprovalRequestCommand extends BaseCommand<SenderCreateApprovalRequestData> {}
 
-    class SampleReassignData {
-      @IsString() @IsNotEmpty() projectId!: string;
-      @IsString() @IsNotEmpty() projectLabel!: string;
-      @IsArray() @IsString({ each: true }) approvers!: string[];
-    }
-
-    @IntegrationEvent({
-      type: 'project',
-      action: 'manager_changed',
+    @OutgoingCommand({
+      target: 'w-manage-approval',
+      pattern: 'approval.reassign_approvers',
       version: 1,
-      data: SampleReassignData,
-      approval: (d) => ({
-        intent: 'reassign',
-        scope: { projectId: d.projectId, label: d.projectLabel },
-        approvers: d.approvers,
-      }),
+      data: SenderReassignApproversData,
     })
-    class SampleReassignEvent extends BaseEvent<SampleReassignData> {}
+    class TestReassignApproversCommand extends BaseCommand<SenderReassignApproversData> {}
 
-    class SamplePlainData {
-      @IsString() @IsNotEmpty() note!: string;
-    }
+    TestCreateApprovalRequestCommandCtor = TestCreateApprovalRequestCommand;
+    TestReassignApproversCommandCtor = TestReassignApproversCommand;
 
-    @IntegrationEvent({
-      type: 'task',
-      action: 'noted',
-      version: 1,
-      data: SamplePlainData,
-    })
-    class SamplePlainEvent extends BaseEvent<SamplePlainData> {}
-
-    SampleRequestEventCtor = SampleRequestEvent;
-    SampleReassignEventCtor = SampleReassignEvent;
-    SamplePlainEventCtor = SamplePlainEvent;
-
-    process.env.SERVICE_NAME = 'w-test-publisher';
+    process.env.SERVICE_NAME = 'w-test-sender';
+    process.env.RABBITMQ_COMMAND_TARGETS = `w-manage-approval=${queue}`;
 
     @Module({
       imports: [
         CqrsModule.forRoot(),
-        DatabaseModule.forRoot({ uri: mongoUri }),
+        DatabaseModule.forRoot({ uri: senderMongoUri }),
         RabbitMQModule.forRoot({
           uri: rabbitUri,
-          queue: `w-test-publisher.${tag}`,
+          queue: senderQueue,
           exchange,
           retryDelaysMs: [],
         }),
@@ -499,25 +591,27 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
           exchange,
           relay: { intervalMs: 40, batchSize: 10 },
         }),
-        EventPublishModule.forFeature([
-          SampleRequestEvent,
-          SampleReassignEvent,
-          SamplePlainEvent,
+        CommandPublishModule.forFeature([
+          TestCreateApprovalRequestCommand,
+          TestReassignApproversCommand,
         ]),
       ],
     })
-    class PublisherApp {}
+    class SenderApp {}
 
-    publisherApp = await NestFactory.create(PublisherApp, {
+    senderApp = await NestFactory.create(SenderApp, {
       logger: false,
       abortOnError: false,
     });
-    await publisherApp.init();
-    pubUow = publisherApp.get(UnitOfWork);
-    pubEventBus = publisherApp.get(EventBus);
+    await senderApp.init();
+    senderUow = senderApp.get(UnitOfWork);
+    senderCommandBus = senderApp.get(CommandBus);
+    const senderConn = senderApp.get<Connection>(getDatabaseConnectionToken());
+    senderOutbox = senderConn.db!.collection<OutboxRecord>(OUTBOX_COLLECTION);
 
     // Restore worker SERVICE_NAME for any subsequent BaseEvent construction in approvalApp.
     process.env.SERVICE_NAME = 'w-manage-approval';
+    delete process.env.RABBITMQ_COMMAND_TARGETS;
   }, 120_000);
 
   afterAll(async () => {
@@ -527,10 +621,12 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       }
     }
     Object.assign(process.env, savedEnv);
+    resetDecoratedOutgoingCommands();
+    resetDecoratedIntegrationEvents();
 
     try {
       rpcClient?.close();
-      await publisherApp?.close();
+      await senderApp?.close();
       await approvalApp?.close();
       await authzApp?.close();
       if (registryServer) {
@@ -549,7 +645,14 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
           await amqpChannel
             ?.deleteQueue(`${queue}.retry.400ms`)
             .catch(() => undefined);
+          await amqpChannel?.deleteQueue(senderQueue).catch(() => undefined);
+          await amqpChannel
+            ?.deleteQueue(`${senderQueue}.dlq`)
+            .catch(() => undefined);
           await amqpChannel?.deleteExchange(dlx).catch(() => undefined);
+          await amqpChannel
+            ?.deleteExchange(`${senderQueue}.dlx`)
+            .catch(() => undefined);
           await amqpChannel?.deleteExchange(exchange).catch(() => undefined);
           await amqpChannel?.close().catch(() => undefined);
           await amqpConn?.close().catch(() => undefined);
@@ -579,6 +682,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       scopes.deleteMany({}),
       inbox.deleteMany({}),
       outbox.deleteMany({}),
+      senderOutbox.deleteMany({}),
     ]);
     await drainQueue(observerQueue);
     await drainQueue(dlq);
@@ -607,7 +711,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       status: 'pending',
     });
 
-    // Unbound routing key fails mandatory publish -> proves @ConsumedAnyEvent does not auto-bind.
+    // Unbound routing key fails mandatory publish -> proves w-manage-approval does not auto-bind to pm.events.
     await expect(
       approvalRabbit.publishEvent(
         {
@@ -626,38 +730,19 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     ).rejects.toThrow(/matching queue/);
   });
 
-  it('ingests outbox-published approval request, ignores non-approval events, deduplicates redelivery and pending duplicates, and allows new round after decision', async () => {
-    await amqpChannel!.bindQueue(queue, exchange, 'timesheet.submitted');
-    await amqpChannel!.bindQueue(queue, exchange, 'task.noted');
-
-    // 1. Non-approval event -> ignored and acked, 0 requests, 0 DLQ.
-    await RequestContext.run(
-      { requestId: 'corr-plain', actor: { type: 'user', id: 'u-member' } },
+  it('ingests CommandBus approval.create_request commands, strips extra fields, deduplicates redelivery and pending duplicates, supports empty approvers, and allows new round after decision', async () => {
+    // 1. Approval request sent via CommandBus -> creates pending request.
+    const cmd1 = await sendCommand(
+      { type: 'user', id: 'u-member' },
       () =>
-        pubUow.run(async () => {
-          pubEventBus.publish(new SamplePlainEventCtor({ note: 'hello' }));
+        new TestCreateApprovalRequestCommandCtor({
+          subject: { type: 'timesheet', id: 'ts-100', label: 'Week 49' },
+          scope: { projectId: 'proj-alpha', label: 'Alpha' },
+          scopeRevision: 1,
+          approvers: ['u-pm'],
+          extraSenderField: 'must-be-stripped',
         }),
-    );
-    await until(async () => (await inbox.countDocuments()) === 1);
-    expect(await approvals.countDocuments()).toBe(0);
-    expect(await amqpChannel!.get(dlq, { noAck: true })).toBe(false);
-
-    // 2. Approval request published via publisher outbox -> creates pending request.
-    await RequestContext.run(
-      { requestId: 'corr-req-1', actor: { type: 'user', id: 'u-member' } },
-      () =>
-        pubUow.run(async () => {
-          pubEventBus.publish(
-            new SampleRequestEventCtor({
-              subjectType: 'timesheet',
-              subjectId: 'ts-100',
-              subjectLabel: 'Week 49',
-              projectId: 'proj-alpha',
-              projectLabel: 'Alpha',
-              approvers: ['u-pm'],
-            }),
-          );
-        }),
+      'corr-req-1',
     );
 
     const created = await until(async () =>
@@ -666,52 +751,71 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     expect(created.status).toBe('pending');
     expect(created.approvers).toEqual(['u-pm']);
     expect(created.requestedBy).toEqual({ type: 'user', id: 'u-member' });
-    expect(created.source).toBe('w-test-publisher');
+    expect(created.source).toBe('w-test-sender');
+    expect(created.sourceEventId).toBe(cmd1.id);
 
-    // 3. Duplicate delivery of the exact same eventId -> still 1 record, 0 DLQ.
-    const dupEvent: RmqEvent = {
-      id: created.sourceEventId as string,
-      type: 'timesheet',
-      action: 'submitted',
+    await until(async () => {
+      const row = await senderOutbox.findOne({ _id: cmd1.id });
+      return row?.status === 'published' ? row : null;
+    });
+    const outboxRow = await senderOutbox.findOne({ _id: cmd1.id });
+    expect(outboxRow).toMatchObject({
+      kind: 'command',
+      destination: queue,
+      status: 'published',
+    });
+
+    const inboxRow = await inbox.findOne({
+      _id: `w-manage-approval:${cmd1.id}` as any,
+    });
+    expect(inboxRow).toMatchObject({
+      consumer: 'w-manage-approval',
+      eventId: cmd1.id,
+      routingKey: 'approval.create_request',
       version: 1,
-      source: 'w-test-publisher',
+      source: 'w-test-sender',
+    });
+
+    // 2. Duplicate delivery of the exact same command id -> still 1 record, 0 DLQ.
+    const dupCommand: RmqCommand = {
+      id: created.sourceEventId as string,
+      pattern: 'approval.create_request',
+      version: 1,
+      source: 'w-test-sender',
+      target: 'w-manage-approval',
       occurredAt: new Date().toISOString(),
       correlationId: 'corr-req-1',
       actor: { type: 'user', id: 'u-member' },
-      approval: {
-        intent: 'request',
+      data: {
         subject: { type: 'timesheet', id: 'ts-100', label: 'Week 49' },
         scope: { projectId: 'proj-alpha', label: 'Alpha' },
+        scopeRevision: 1,
         approvers: ['u-pm'],
       },
-      data: { timesheetId: 'ts-100' },
     };
-    await approvalRabbit.publishEvent(dupEvent, { exchange });
+    await approvalRabbit.publishCommand(dupCommand, { queue });
     await delay(250);
     expect(await approvals.countDocuments({ 'subject.id': 'ts-100' })).toBe(1);
     expect(await amqpChannel!.get(dlq, { noAck: true })).toBe(false);
 
-    // 4. New event for SAME subject while still pending -> ignored, still 1 pending record.
-    await RequestContext.run(
-      { requestId: 'corr-req-dup', actor: { type: 'user', id: 'u-member' } },
+    // 3. New command for SAME subject while still pending -> ignored, still 1 pending record.
+    const cmdDupSubject = await sendCommand(
+      { type: 'user', id: 'u-member' },
       () =>
-        pubUow.run(async () => {
-          pubEventBus.publish(
-            new SampleRequestEventCtor({
-              subjectType: 'timesheet',
-              subjectId: 'ts-100',
-              subjectLabel: 'Week 49',
-              projectId: 'proj-alpha',
-              projectLabel: 'Alpha',
-              approvers: ['u-pm'],
-            }),
-          );
+        new TestCreateApprovalRequestCommandCtor({
+          subject: { type: 'timesheet', id: 'ts-100', label: 'Week 49' },
+          scope: { projectId: 'proj-alpha', label: 'Alpha' },
+          scopeRevision: 2,
+          approvers: ['u-pm'],
         }),
+      'corr-req-dup',
     );
-    await until(async () => (await inbox.countDocuments()) === 3);
+    await until(async () =>
+      inbox.findOne({ _id: `w-manage-approval:${cmdDupSubject.id}` as any }),
+    );
     expect(await approvals.countDocuments({ 'subject.id': 'ts-100' })).toBe(1);
 
-    // 5. Reject the first request, then send a new request for same subject -> creates round 2!
+    // 4. Reject the first request, then send a new command for same subject -> creates round 2!
     const rejected = await rpc<ApprovalRequestView>(
       'approval.reject',
       gatewayPayload('u-pm', [], {
@@ -739,24 +843,24 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       note: 'Please adjust hours',
     });
 
-    await RequestContext.run(
-      { requestId: 'corr-req-round2', actor: { type: 'user', id: 'u-member' } },
+    await sendCommand(
+      { type: 'user', id: 'u-member' },
       () =>
-        pubUow.run(async () => {
-          pubEventBus.publish(
-            new SampleRequestEventCtor({
-              subjectType: 'timesheet',
-              subjectId: 'ts-100',
-              subjectLabel: 'Week 49 (resubmitted)',
-              projectId: 'proj-alpha',
-              projectLabel: 'Alpha',
-              approvers: ['u-pm'],
-            }),
-          );
+        new TestCreateApprovalRequestCommandCtor({
+          subject: {
+            type: 'timesheet',
+            id: 'ts-100',
+            label: 'Week 49 (resubmitted)',
+          },
+          scope: { projectId: 'proj-alpha', label: 'Alpha' },
+          scopeRevision: 3,
+          approvers: ['u-pm'],
         }),
+      'corr-req-round2',
     );
     await until(
-      async () => (await approvals.countDocuments({ 'subject.id': 'ts-100' })) === 2,
+      async () =>
+        (await approvals.countDocuments({ 'subject.id': 'ts-100' })) === 2,
     );
     expect(
       await approvals.countDocuments({
@@ -764,136 +868,145 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
         status: 'pending',
       }),
     ).toBe(1);
+
+    // 5. Empty approvers: [] (no scope) -> visible/decidable only by approvals:decide user.
+    await sendCommand(
+      { type: 'user', id: 'u-member' },
+      () =>
+        new TestCreateApprovalRequestCommandCtor({
+          subject: { type: 'expense', id: 'exp-decide-only', label: 'Flight' },
+          approvers: [],
+        }),
+      'corr-empty-approvers',
+    );
+    const decideOnlyDoc = await until(async () =>
+      approvals.findOne({ 'subject.id': 'exp-decide-only' }),
+    );
+    expect(decideOnlyDoc.approvers).toEqual([]);
+    expect(decideOnlyDoc.status).toBe('pending');
+    const pmInboxForEmpty = await rpc<Page<ApprovalRequestView>>(
+      'approval.inbox.list',
+      gatewayPayload('u-pm', [], { subjectType: 'expense' }),
+    );
+    expect(pmInboxForEmpty.items).toHaveLength(0);
+    const seniorApproved = await rpc<ApprovalRequestView>(
+      'approval.approve',
+      gatewayPayload('u-senior', [APPROVAL_DECIDE_PERMISSION], {
+        id: decideOnlyDoc._id,
+      }),
+    );
+    expect(seniorApproved.status).toBe('approved');
+    await nextObservedEvent();
   });
 
-  it('handles reassign arriving BEFORE an older request and updates existing pending requests only', async () => {
-    await amqpChannel!.bindQueue(queue, exchange, 'timesheet.submitted');
-    await amqpChannel!.bindQueue(queue, exchange, 'project.manager_changed');
-
-    const baseMs = Date.now() - 60_000;
-    const tOlderRequest = new Date(baseMs).toISOString();
-    const tStaleReassign = new Date(baseMs + 5_000).toISOString();
-    const tFirstReassign = new Date(baseMs + 10_000).toISOString();
-
-    // 1. Newer reassign arrives FIRST (base + 10s)
-    await approvalRabbit.publishEvent(
+  it('handles reassign arriving BEFORE a lower-revision request and updates existing pending requests only', async () => {
+    // 1. Higher-revision reassign (rev 2) arrives FIRST
+    await approvalRabbit.publishCommand(
       {
         id: randomUUID(),
-        type: 'project',
-        action: 'manager_changed',
+        pattern: 'approval.reassign_approvers',
         version: 1,
         source: 'w-resource-management',
-        occurredAt: tFirstReassign,
+        target: 'w-manage-approval',
+        occurredAt: new Date().toISOString(),
         correlationId: 'corr-re-1',
         actor: { type: 'user', id: 'u-admin' },
-        approval: {
-          intent: 'reassign',
+        data: {
           scope: { projectId: 'proj-ooo', label: 'OutOfOrder' },
+          scopeRevision: 2,
           approvers: ['u-pm-new'],
         },
-        data: {},
       },
-      { exchange },
+      { queue },
     );
     await until(async () => scopes.findOne({ _id: 'proj-ooo' as any }));
 
-    // 2. Older request arrives AFTER (base) with old approvers -> adopts newer u-pm-new!
-    await approvalRabbit.publishEvent(
+    // 2. Lower-revision request (rev 1) arrives AFTER with old approvers -> adopts newer u-pm-new!
+    await approvalRabbit.publishCommand(
       {
         id: randomUUID(),
-        type: 'timesheet',
-        action: 'submitted',
+        pattern: 'approval.create_request',
         version: 1,
         source: 'w-resource-management',
-        occurredAt: tOlderRequest,
+        target: 'w-manage-approval',
+        occurredAt: new Date().toISOString(),
         correlationId: 'corr-req-old',
         actor: { type: 'user', id: 'u-member' },
-        approval: {
-          intent: 'request',
+        data: {
           subject: { type: 'timesheet', id: 'ts-ooo', label: 'Old ts' },
           scope: { projectId: 'proj-ooo', label: 'OutOfOrder' },
+          scopeRevision: 1,
           approvers: ['u-pm-old'],
         },
-        data: {},
       },
-      { exchange },
+      { queue },
     );
 
     const doc = await until(async () =>
       approvals.findOne({ 'subject.id': 'ts-ooo' }),
     );
     expect(doc.approvers).toEqual(['u-pm-new']);
-    expect((doc.approversAt as Date).toISOString()).toBe(tFirstReassign);
+    expect(doc.approversRevision).toBe(2);
 
-    // 3. Stale reassign (base + 5s) is ignored; newer reassign (now) updates pending request!
-    await approvalRabbit.publishEvent(
+    // 3. Stale reassign (rev 1 < stored rev 2) is ignored; rev 3 reassign via CommandBus updates pending request!
+    const staleReassignId = randomUUID();
+    await approvalRabbit.publishCommand(
       {
-        id: randomUUID(),
-        type: 'project',
-        action: 'manager_changed',
+        id: staleReassignId,
+        pattern: 'approval.reassign_approvers',
         version: 1,
         source: 'w-resource-management',
-        occurredAt: tStaleReassign,
+        target: 'w-manage-approval',
+        occurredAt: new Date().toISOString(),
         correlationId: 'corr-re-stale',
         actor: { type: 'user', id: 'u-admin' },
-        approval: {
-          intent: 'reassign',
+        data: {
           scope: { projectId: 'proj-ooo', label: 'OutOfOrder' },
+          scopeRevision: 1,
           approvers: ['u-pm-stale'],
         },
-        data: {},
       },
-      { exchange },
+      { queue },
     );
-    await until(async () => (await inbox.countDocuments()) === 3);
+    await until(async () =>
+      inbox.findOne({ _id: `w-manage-approval:${staleReassignId}` as any }),
+    );
     expect((await approvals.findOne({ _id: doc._id }))?.approvers).toEqual([
       'u-pm-new',
     ]);
 
-    await RequestContext.run(
-      { requestId: 'corr-re-latest', actor: { type: 'user', id: 'u-admin' } },
+    await sendCommand(
+      { type: 'user', id: 'u-admin' },
       () =>
-        pubUow.run(async () => {
-          pubEventBus.publish(
-            new SampleReassignEventCtor({
-              projectId: 'proj-ooo',
-              projectLabel: 'OutOfOrder',
-              approvers: ['u-pm-final'],
-            }),
-          );
+        new TestReassignApproversCommandCtor({
+          scope: { projectId: 'proj-ooo', label: 'OutOfOrder' },
+          scopeRevision: 3,
+          approvers: ['u-pm-final'],
         }),
+      'corr-re-latest',
     );
 
     await until(async () => {
       const current = await approvals.findOne({ _id: doc._id });
       return current?.approvers?.[0] === 'u-pm-final';
     });
+    expect((await approvals.findOne({ _id: doc._id }))?.approversRevision).toBe(
+      3,
+    );
   }, 15_000);
 
-  it('auto-approves for approver and approvals:decide user (with retry on transient authz error), never for system, and sends malformed approval to DLQ', async () => {
-    await amqpChannel!.bindQueue(queue, exchange, 'timesheet.submitted');
-
-    // 1. User actor in approvers -> auto-approved + approval_request.approved emitted with preserved correlationId.
-    const selfEvtId = randomUUID();
-    await approvalRabbit.publishEvent(
-      {
-        id: selfEvtId,
-        type: 'timesheet',
-        action: 'submitted',
-        version: 1,
-        source: 'w-resource-management',
-        occurredAt: new Date().toISOString(),
-        correlationId: 'corr-self-pm',
-        actor: { type: 'user', id: 'u-pm' },
-        approval: {
-          intent: 'request',
+  it('auto-approves for approver and approvals:decide user (with retry on transient authz error), never for system, and sends invalid data, wrong version, and unregistered pattern to DLQ', async () => {
+    // 1. User actor in approvers -> auto-approved + approval_request.approved emitted with preserved correlationId & causationId.
+    const selfCmd = await sendCommand(
+      { type: 'user', id: 'u-pm' },
+      () =>
+        new TestCreateApprovalRequestCommandCtor({
           subject: { type: 'timesheet', id: 'ts-self-pm', label: 'PM Week' },
           scope: { projectId: 'proj-1', label: 'Core' },
+          scopeRevision: 1,
           approvers: ['u-pm'],
-        },
-        data: {},
-      },
-      { exchange },
+        }),
+      'corr-self-pm',
     );
 
     const selfDoc = await until(async () =>
@@ -906,7 +1019,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     expect(selfResult.type).toBe('approval_request');
     expect(selfResult.action).toBe('approved');
     expect(selfResult.correlationId).toBe('corr-self-pm');
-    expect(selfResult.causationId).toBe(selfEvtId);
+    expect(selfResult.causationId).toBe(selfCmd.id);
     expect(selfResult.actor).toEqual({ type: 'user', id: 'u-pm' });
     expect(selfResult.data).toEqual({
       requestId: selfDoc._id,
@@ -925,24 +1038,18 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     allowedDecideUsers.add('u-senior');
     authzTransientFailures = 1;
 
-    await approvalRabbit.publishEvent(
-      {
-        id: randomUUID(),
-        type: 'timesheet',
-        action: 'submitted',
-        version: 1,
-        source: 'w-resource-management',
-        occurredAt: new Date().toISOString(),
-        correlationId: 'corr-senior',
-        actor: { type: 'user', id: 'u-senior' },
-        approval: {
-          intent: 'request',
-          subject: { type: 'timesheet', id: 'ts-senior', label: 'Senior Week' },
+    await sendCommand(
+      { type: 'user', id: 'u-senior' },
+      () =>
+        new TestCreateApprovalRequestCommandCtor({
+          subject: {
+            type: 'timesheet',
+            id: 'ts-senior',
+            label: 'Senior Week',
+          },
           approvers: ['u-pm'],
-        },
-        data: {},
-      },
-      { exchange },
+        }),
+      'corr-senior',
     );
 
     const seniorDoc = await until(async () =>
@@ -960,24 +1067,14 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     });
 
     // 3. System actor -> never auto-approved even if listed in approvers.
-    await approvalRabbit.publishEvent(
-      {
-        id: randomUUID(),
-        type: 'timesheet',
-        action: 'submitted',
-        version: 1,
-        source: 'w-scheduler',
-        occurredAt: new Date().toISOString(),
-        correlationId: 'corr-system',
-        actor: { type: 'system', id: 'w-scheduler' },
-        approval: {
-          intent: 'request',
+    await sendCommand(
+      { type: 'system', id: 'w-scheduler' },
+      () =>
+        new TestCreateApprovalRequestCommandCtor({
           subject: { type: 'timesheet', id: 'ts-sys', label: 'Auto Gen' },
           approvers: ['w-scheduler'],
-        },
-        data: {},
-      },
-      { exchange },
+        }),
+      'corr-system',
     );
     const sysDoc = await until(async () =>
       approvals.findOne({ 'subject.id': 'ts-sys' }),
@@ -985,61 +1082,176 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     expect(sysDoc.status).toBe('pending');
     expect(sysDoc.decision).toBeUndefined();
 
-    // 4. Malformed approval block -> NonRetryableError -> DLQ.
-    await approvalRabbit.publishEvent(
+    // 4a. Malformed command DTO -> NonRetryableError -> DLQ immediately.
+    const badDataId = randomUUID();
+    await approvalRabbit.publishCommand(
       {
-        id: randomUUID(),
-        type: 'timesheet',
-        action: 'submitted',
+        id: badDataId,
+        pattern: 'approval.create_request',
         version: 1,
         source: 'w-bad',
+        target: 'w-manage-approval',
         occurredAt: new Date().toISOString(),
-        correlationId: 'corr-bad',
+        correlationId: 'corr-bad-data',
         actor: { type: 'user', id: 'u-member' },
-        approval: {
-          intent: 'request',
+        data: {
           subject: { type: 'timesheet', id: '', label: 'Bad' },
           approvers: ['u-pm'],
         },
-        data: {},
       },
-      { exchange },
+      { queue },
     );
 
-    const dlqMsg = await until(async () =>
+    const badDataDlq = await until(async () =>
       amqpChannel!.get(dlq, { noAck: true }),
     );
-    expect(dlqMsg).toBeTruthy();
+    expect(JSON.parse(badDataDlq.content.toString()).data.id).toBe(badDataId);
+    expect(badDataDlq.properties.headers?.['x-failure-reason']).toBe(
+      'non-retryable',
+    );
+    expect(badDataDlq.properties.headers?.['x-retry-count']).toBe(0);
+
+    // 4b. Wrong command version -> NonRetryableError -> DLQ immediately.
+    const wrongVersionId = randomUUID();
+    await approvalRabbit.publishCommand(
+      {
+        id: wrongVersionId,
+        pattern: 'approval.create_request',
+        version: 2,
+        source: 'w-bad',
+        target: 'w-manage-approval',
+        occurredAt: new Date().toISOString(),
+        correlationId: 'corr-bad-ver',
+        actor: { type: 'user', id: 'u-member' },
+        data: {
+          subject: { type: 'timesheet', id: 'ts-bad-ver', label: 'Bad Ver' },
+          approvers: ['u-pm'],
+        },
+      },
+      { queue },
+    );
+
+    const wrongVersionDlq = await until(async () =>
+      amqpChannel!.get(dlq, { noAck: true }),
+    );
+    expect(JSON.parse(wrongVersionDlq.content.toString()).data.id).toBe(
+      wrongVersionId,
+    );
+    expect(wrongVersionDlq.properties.headers?.['x-failure-reason']).toBe(
+      'non-retryable',
+    );
+    expect(wrongVersionDlq.properties.headers?.['x-retry-count']).toBe(0);
+
+    // 4c. Unknown command pattern -> DLQ immediately (invalid-command).
+    const unknownPatternId = randomUUID();
+    await approvalRabbit.publishCommand(
+      {
+        id: unknownPatternId,
+        pattern: 'approval.unknown_action',
+        version: 1,
+        source: 'w-bad',
+        target: 'w-manage-approval',
+        occurredAt: new Date().toISOString(),
+        correlationId: 'corr-unknown-pattern',
+        actor: { type: 'user', id: 'u-member' },
+        data: {
+          subject: { type: 'timesheet', id: 'ts-unknown', label: 'Unknown' },
+          approvers: ['u-pm'],
+        },
+      },
+      { queue },
+    );
+
+    const unknownPatternDlq = await until(async () =>
+      amqpChannel!.get(dlq, { noAck: true }),
+    );
+    expect(JSON.parse(unknownPatternDlq.content.toString()).data.id).toBe(
+      unknownPatternId,
+    );
+    expect(unknownPatternDlq.properties.headers?.['x-failure-reason']).toBe(
+      'invalid-command',
+    );
+    expect(unknownPatternDlq.properties.headers?.['x-retry-count']).toBe(0);
+
+    // 4d. Missing/forbidden/invalid scopeRevision -> NonRetryableError -> DLQ immediately.
+    const invalidRevisionCases: Array<{
+      pattern: 'approval.create_request' | 'approval.reassign_approvers';
+      data: Record<string, unknown>;
+    }> = [
+      {
+        pattern: 'approval.create_request',
+        data: {
+          subject: { type: 'task', id: 'task-no-rev', label: 'Missing rev' },
+          scope: { projectId: 'proj-bad-rev', label: 'Bad Rev' },
+          approvers: ['u-pm'],
+        },
+      },
+      {
+        pattern: 'approval.create_request',
+        data: {
+          subject: {
+            type: 'timesheet',
+            id: 'ts-has-rev',
+            label: 'Unscoped rev',
+          },
+          scopeRevision: 1,
+          approvers: ['u-pm'],
+        },
+      },
+      {
+        pattern: 'approval.reassign_approvers',
+        data: {
+          scope: { projectId: 'proj-bad-rev', label: 'Bad Rev' },
+          scopeRevision: 0,
+          approvers: ['u-pm'],
+        },
+      },
+    ];
+
+    for (const badCase of invalidRevisionCases) {
+      const cmdId = randomUUID();
+      await approvalRabbit.publishCommand(
+        {
+          id: cmdId,
+          pattern: badCase.pattern,
+          version: 1,
+          source: 'w-bad',
+          target: 'w-manage-approval',
+          occurredAt: new Date().toISOString(),
+          correlationId: `corr-${cmdId}`,
+          actor: { type: 'user', id: 'u-member' },
+          data: badCase.data,
+        },
+        { queue },
+      );
+      const deadMsg = await until(async () =>
+        amqpChannel!.get(dlq, { noAck: true }),
+      );
+      expect(JSON.parse(deadMsg.content.toString()).data.id).toBe(cmdId);
+      expect(deadMsg.properties.headers?.['x-failure-reason']).toBe(
+        'non-retryable',
+      );
+      expect(deadMsg.properties.headers?.['x-retry-count']).toBe(0);
+    }
   });
 
   it('enforces optimistic concurrency on two simultaneous decisions (one wins, one gets 409 ALREADY_DECIDED) and enforces query permissions + keyset pagination', async () => {
-    await amqpChannel!.bindQueue(queue, exchange, 'timesheet.submitted');
-
-    // Create 3 pending requests
+    // Create 3 pending requests via CommandBus
     for (let i = 1; i <= 3; i++) {
-      await approvalRabbit.publishEvent(
-        {
-          id: randomUUID(),
-          type: 'timesheet',
-          action: 'submitted',
-          version: 1,
-          source: 'w-resource-management',
-          occurredAt: new Date(Date.now() + i * 1000).toISOString(),
-          correlationId: `corr-p-${i}`,
-          actor: { type: 'user', id: 'u-member' },
-          approval: {
-            intent: 'request',
+      await sendCommand(
+        { type: 'user', id: 'u-member' },
+        () =>
+          new TestCreateApprovalRequestCommandCtor({
             subject: {
               type: i === 3 ? 'expense' : 'timesheet',
               id: `sub-${i}`,
               label: `Item ${i}`,
             },
             scope: { projectId: i === 1 ? 'proj-a' : 'proj-b', label: 'P' },
+            scopeRevision: i === 1 ? 1 : i - 1,
             approvers: i === 1 ? ['u-pm-a'] : ['u-pm-b'],
-          },
-          data: {},
-        },
-        { exchange },
+          }),
+        `corr-p-${i}`,
       );
       await until(async () => (await approvals.countDocuments()) === i);
       await delay(10);
@@ -1145,27 +1357,15 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
   });
 
   it('rolls back approval write when outbox insert fails inside the transaction (manual decide & auto-approve)', async () => {
-    await amqpChannel!.bindQueue(queue, exchange, 'timesheet.submitted');
-
-    // Seed a pending approval request
-    await approvalRabbit.publishEvent(
-      {
-        id: randomUUID(),
-        type: 'timesheet',
-        action: 'submitted',
-        version: 1,
-        source: 'w-resource-management',
-        occurredAt: new Date().toISOString(),
-        correlationId: 'corr-rb-1',
-        actor: { type: 'user', id: 'u-member' },
-        approval: {
-          intent: 'request',
+    // Seed a pending approval request via CommandBus
+    await sendCommand(
+      { type: 'user', id: 'u-member' },
+      () =>
+        new TestCreateApprovalRequestCommandCtor({
           subject: { type: 'timesheet', id: 'ts-rb', label: 'Rollback Test' },
           approvers: ['u-pm'],
-        },
-        data: {},
-      },
-      { exchange },
+        }),
+      'corr-rb-1',
     );
     const pending = await until(async () =>
       approvals.findOne({ 'subject.id': 'ts-rb' }),
@@ -1214,29 +1414,18 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
 
       // 2. Auto-approve fails on first outbox write -> rolls back BOTH approval request AND inbox, then retries and succeeds!
       failOutboxOnce = true;
-      const autoEvtId = randomUUID();
-      await approvalRabbit.publishEvent(
-        {
-          id: autoEvtId,
-          type: 'timesheet',
-          action: 'submitted',
-          version: 1,
-          source: 'w-resource-management',
-          occurredAt: new Date().toISOString(),
-          correlationId: 'corr-rb-auto',
-          actor: { type: 'user', id: 'u-pm' },
-          approval: {
-            intent: 'request',
+      await sendCommand(
+        { type: 'user', id: 'u-pm' },
+        () =>
+          new TestCreateApprovalRequestCommandCtor({
             subject: {
               type: 'timesheet',
               id: 'ts-rb-auto',
               label: 'Auto Rollback Retry',
             },
             approvers: ['u-pm'],
-          },
-          data: {},
-        },
-        { exchange },
+          }),
+        'corr-rb-auto',
       );
 
       // After retry, it commits cleanly and emits exactly 1 approved event.
@@ -1256,6 +1445,331 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     }
   });
 
+  it('orders create_request and reassign_approvers strictly by scopeRevision under equal or skewed (older) occurredAt using production handlers and RPC authorization', async () => {
+    const publishCreate = async (params: {
+      projectId: string;
+      subjectId: string;
+      scopeRevision: number;
+      occurredAt: string;
+      approvers: string[];
+      actorId?: string;
+    }) => {
+      const id = randomUUID();
+      await approvalRabbit.publishCommand(
+        {
+          id,
+          pattern: 'approval.create_request',
+          version: 1,
+          source: 'w-resource-management',
+          target: 'w-manage-approval',
+          occurredAt: params.occurredAt,
+          correlationId: `corr-${id}`,
+          actor: { type: 'user', id: params.actorId ?? 'u-member' },
+          data: {
+            subject: {
+              type: 'task',
+              id: params.subjectId,
+              label: `Task ${params.subjectId}`,
+            },
+            scope: { projectId: params.projectId, label: 'F1 Project' },
+            scopeRevision: params.scopeRevision,
+            approvers: params.approvers,
+          },
+        },
+        { queue },
+      );
+      return id;
+    };
+
+    const publishReassign = async (params: {
+      projectId: string;
+      scopeRevision: number;
+      occurredAt: string;
+      approvers: string[];
+    }) => {
+      const id = randomUUID();
+      await approvalRabbit.publishCommand(
+        {
+          id,
+          pattern: 'approval.reassign_approvers',
+          version: 1,
+          source: 'w-resource-management',
+          target: 'w-manage-approval',
+          occurredAt: params.occurredAt,
+          correlationId: `corr-${id}`,
+          actor: { type: 'user', id: 'u-admin' },
+          data: {
+            scope: { projectId: params.projectId, label: 'F1 Project' },
+            scopeRevision: params.scopeRevision,
+            approvers: params.approvers,
+          },
+        },
+        { queue },
+      );
+      return id;
+    };
+
+    const assertWinnerAndApprove = async (params: {
+      requestId: string;
+      winnerUserId: string;
+      rejectedUsers: Array<{ userId: string; expectedStatus: 403 | 404 }>;
+    }) => {
+      for (const denied of params.rejectedUsers) {
+        const inboxPage = await rpc<Page<ApprovalRequestView>>(
+          'approval.inbox.list',
+          gatewayPayload(denied.userId, [], { limit: 20 }),
+        );
+        expect(inboxPage.items.some((i) => i.id === params.requestId)).toBe(
+          false,
+        );
+        await expect(
+          rpc(
+            'approval.approve',
+            gatewayPayload(denied.userId, [], { id: params.requestId }),
+          ),
+        ).rejects.toMatchObject({ statusCode: denied.expectedStatus });
+      }
+
+      const winnerInbox = await rpc<Page<ApprovalRequestView>>(
+        'approval.inbox.list',
+        gatewayPayload(params.winnerUserId, [], { limit: 20 }),
+      );
+      expect(winnerInbox.items.some((i) => i.id === params.requestId)).toBe(
+        true,
+      );
+      const approved = await rpc<ApprovalRequestView>(
+        'approval.approve',
+        gatewayPayload(params.winnerUserId, [], { id: params.requestId }),
+      );
+      expect(approved.status).toBe('approved');
+      await nextObservedEvent();
+    };
+
+    const tEqual = '2026-12-09T05:00:00.123Z';
+
+    // 1. Equal occurredAt: create (rev 1) then reassign (rev 2)
+    await publishCreate({
+      projectId: 'proj-f1-eq1',
+      subjectId: 'task-f1-eq1',
+      scopeRevision: 1,
+      occurredAt: tEqual,
+      approvers: ['u-eq1-old'],
+    });
+    const eq1Init = await until(async () =>
+      approvals.findOne({ 'subject.id': 'task-f1-eq1' }),
+    );
+    await publishReassign({
+      projectId: 'proj-f1-eq1',
+      scopeRevision: 2,
+      occurredAt: tEqual,
+      approvers: ['u-eq1-new'],
+    });
+    const eq1Final = await until(async () => {
+      const doc = await approvals.findOne({ _id: eq1Init._id });
+      return doc?.approversRevision === 2 ? doc : null;
+    });
+    expect(eq1Final.approvers).toEqual(['u-eq1-new']);
+    expect(await scopes.findOne({ _id: 'proj-f1-eq1' as any })).toMatchObject({
+      approvers: ['u-eq1-new'],
+      revision: 2,
+    });
+    await assertWinnerAndApprove({
+      requestId: eq1Final._id as unknown as string,
+      winnerUserId: 'u-eq1-new',
+      rejectedUsers: [{ userId: 'u-eq1-old', expectedStatus: 404 }],
+    });
+
+    // 2. Equal occurredAt: reassign (rev 2) arrives FIRST, then create (rev 1, old PM actor) arrives SECOND (no false self-approve!)
+    await publishReassign({
+      projectId: 'proj-f1-eq2',
+      scopeRevision: 2,
+      occurredAt: tEqual,
+      approvers: ['u-eq2-new'],
+    });
+    await until(async () => scopes.findOne({ _id: 'proj-f1-eq2' as any }));
+    await publishCreate({
+      projectId: 'proj-f1-eq2',
+      subjectId: 'task-f1-eq2',
+      scopeRevision: 1,
+      occurredAt: tEqual,
+      approvers: ['u-eq2-old'],
+      actorId: 'u-eq2-old',
+    });
+    const eq2Doc = await until(async () =>
+      approvals.findOne({ 'subject.id': 'task-f1-eq2' }),
+    );
+    expect(eq2Doc.status).toBe('pending');
+    expect(eq2Doc.decision).toBeUndefined();
+    expect(eq2Doc.approvers).toEqual(['u-eq2-new']);
+    expect(eq2Doc.approversRevision).toBe(2);
+    await assertWinnerAndApprove({
+      requestId: eq2Doc._id as unknown as string,
+      winnerUserId: 'u-eq2-new',
+      rejectedUsers: [{ userId: 'u-eq2-old', expectedStatus: 403 }],
+    });
+
+    // 3. Equal occurredAt: consecutive reassigns (rev 1 -> 2 -> 3)
+    await publishCreate({
+      projectId: 'proj-f1-eq3',
+      subjectId: 'task-f1-eq3',
+      scopeRevision: 1,
+      occurredAt: tEqual,
+      approvers: ['u-eq3-1'],
+    });
+    const eq3Init = await until(async () =>
+      approvals.findOne({ 'subject.id': 'task-f1-eq3' }),
+    );
+    await publishReassign({
+      projectId: 'proj-f1-eq3',
+      scopeRevision: 2,
+      occurredAt: tEqual,
+      approvers: ['u-eq3-2'],
+    });
+    await until(async () => {
+      const doc = await approvals.findOne({ _id: eq3Init._id });
+      return doc?.approversRevision === 2 ? doc : null;
+    });
+    await publishReassign({
+      projectId: 'proj-f1-eq3',
+      scopeRevision: 3,
+      occurredAt: tEqual,
+      approvers: ['u-eq3-3'],
+    });
+    const eq3Final = await until(async () => {
+      const doc = await approvals.findOne({ _id: eq3Init._id });
+      return doc?.approversRevision === 3 ? doc : null;
+    });
+    expect(eq3Final.approvers).toEqual(['u-eq3-3']);
+    expect(await scopes.findOne({ _id: 'proj-f1-eq3' as any })).toMatchObject({
+      approvers: ['u-eq3-3'],
+      revision: 3,
+    });
+    await assertWinnerAndApprove({
+      requestId: eq3Final._id as unknown as string,
+      winnerUserId: 'u-eq3-3',
+      rejectedUsers: [
+        { userId: 'u-eq3-1', expectedStatus: 404 },
+        { userId: 'u-eq3-2', expectedStatus: 404 },
+      ],
+    });
+
+    const tFuture = '2026-12-09T06:10:00.000Z';
+    const tPast = '2026-12-09T05:50:00.000Z';
+
+    // 4. Skewed (older) occurredAt: create (rev 1, tFuture) then reassign (rev 2, tPast)
+    await publishCreate({
+      projectId: 'proj-f1-sk1',
+      subjectId: 'task-f1-sk1',
+      scopeRevision: 1,
+      occurredAt: tFuture,
+      approvers: ['u-sk1-old'],
+    });
+    const sk1Init = await until(async () =>
+      approvals.findOne({ 'subject.id': 'task-f1-sk1' }),
+    );
+    await publishReassign({
+      projectId: 'proj-f1-sk1',
+      scopeRevision: 2,
+      occurredAt: tPast,
+      approvers: ['u-sk1-new'],
+    });
+    const sk1Final = await until(async () => {
+      const doc = await approvals.findOne({ _id: sk1Init._id });
+      return doc?.approversRevision === 2 ? doc : null;
+    });
+    expect(sk1Final.approvers).toEqual(['u-sk1-new']);
+    await assertWinnerAndApprove({
+      requestId: sk1Final._id as unknown as string,
+      winnerUserId: 'u-sk1-new',
+      rejectedUsers: [{ userId: 'u-sk1-old', expectedStatus: 404 }],
+    });
+
+    // 5. Skewed (older) occurredAt: reassign (rev 2, tPast) arrives FIRST, create (rev 1, tFuture, old PM actor) arrives SECOND
+    await publishReassign({
+      projectId: 'proj-f1-sk2',
+      scopeRevision: 2,
+      occurredAt: tPast,
+      approvers: ['u-sk2-new'],
+    });
+    await until(async () => scopes.findOne({ _id: 'proj-f1-sk2' as any }));
+    await publishCreate({
+      projectId: 'proj-f1-sk2',
+      subjectId: 'task-f1-sk2',
+      scopeRevision: 1,
+      occurredAt: tFuture,
+      approvers: ['u-sk2-old'],
+      actorId: 'u-sk2-old',
+    });
+    const sk2Doc = await until(async () =>
+      approvals.findOne({ 'subject.id': 'task-f1-sk2' }),
+    );
+    expect(sk2Doc.status).toBe('pending');
+    expect(sk2Doc.approvers).toEqual(['u-sk2-new']);
+    expect(sk2Doc.approversRevision).toBe(2);
+    await assertWinnerAndApprove({
+      requestId: sk2Doc._id as unknown as string,
+      winnerUserId: 'u-sk2-new',
+      rejectedUsers: [{ userId: 'u-sk2-old', expectedStatus: 403 }],
+    });
+
+    // 6. Skewed (older) occurredAt: consecutive reassigns with decreasing timestamps (rev 1 -> 2 -> 3), plus stale rev 2 with far-future timestamp ignored
+    await publishCreate({
+      projectId: 'proj-f1-sk3',
+      subjectId: 'task-f1-sk3',
+      scopeRevision: 1,
+      occurredAt: '2026-12-09T05:10:00.000Z',
+      approvers: ['u-sk3-1'],
+    });
+    const sk3Init = await until(async () =>
+      approvals.findOne({ 'subject.id': 'task-f1-sk3' }),
+    );
+    await publishReassign({
+      projectId: 'proj-f1-sk3',
+      scopeRevision: 2,
+      occurredAt: '2026-12-09T05:05:00.000Z',
+      approvers: ['u-sk3-2'],
+    });
+    await until(async () => {
+      const doc = await approvals.findOne({ _id: sk3Init._id });
+      return doc?.approversRevision === 2 ? doc : null;
+    });
+    await publishReassign({
+      projectId: 'proj-f1-sk3',
+      scopeRevision: 3,
+      occurredAt: '2026-12-09T05:01:00.000Z',
+      approvers: ['u-sk3-3'],
+    });
+    await until(async () => {
+      const doc = await approvals.findOne({ _id: sk3Init._id });
+      return doc?.approversRevision === 3 ? doc : null;
+    });
+    const staleSk3CmdId = await publishReassign({
+      projectId: 'proj-f1-sk3',
+      scopeRevision: 2,
+      occurredAt: '2026-12-09T07:00:00.000Z',
+      approvers: ['u-sk3-stale'],
+    });
+    await until(async () =>
+      inbox.findOne({ _id: `w-manage-approval:${staleSk3CmdId}` as any }),
+    );
+    const sk3Final = await approvals.findOne({ _id: sk3Init._id });
+    expect(sk3Final?.approvers).toEqual(['u-sk3-3']);
+    expect(sk3Final?.approversRevision).toBe(3);
+    expect(await scopes.findOne({ _id: 'proj-f1-sk3' as any })).toMatchObject({
+      approvers: ['u-sk3-3'],
+      revision: 3,
+    });
+    await assertWinnerAndApprove({
+      requestId: sk3Init._id as unknown as string,
+      winnerUserId: 'u-sk3-3',
+      rejectedUsers: [
+        { userId: 'u-sk3-1', expectedStatus: 404 },
+        { userId: 'u-sk3-2', expectedStatus: 404 },
+        { userId: 'u-sk3-stale', expectedStatus: 404 },
+      ],
+    });
+  }, 30_000);
+
   it('serializes concurrent request and reassign transactions on the same scope.projectId in both orders without stale approvers or false self-approval', async () => {
     const deferred = <T = void>() => {
       let resolve!: (value: T | PromiseLike<T>) => void;
@@ -1273,10 +1787,6 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       APPROVAL_SCOPE_REPOSITORY,
     );
 
-    const tSeed = new Date('2026-12-08T08:00:00.000Z');
-    const tRequest = new Date('2026-12-08T08:05:00.000Z');
-    const tReassign = new Date('2026-12-08T08:10:00.000Z');
-
     // --- Order A: Request starts & reads/locks scope first, pauses before insert; Reassign runs concurrently ---
     {
       const projectId = `proj-race-a-${randomUUID().slice(0, 6)}`;
@@ -1284,7 +1794,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       await scopes.insertOne({
         _id: projectId as any,
         approvers: ['u-pm-old'],
-        occurredAt: tSeed,
+        revision: 1,
       });
 
       const requestReadScope = deferred();
@@ -1324,38 +1834,21 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       );
 
       const requestCmd = new IngestApprovalCommand({
-        id: randomUUID(),
-        type: 'timesheet',
-        action: 'submitted',
-        version: 1,
+        kind: 'create_request',
+        sourceEventId: randomUUID(),
         source: 'w-resource-management',
-        occurredAt: tRequest.toISOString(),
-        correlationId: 'corr-race-a-req',
         actor: { type: 'user', id: 'u-member' },
-        approval: {
-          intent: 'request',
-          subject: { type: 'timesheet', id: subjectId, label: 'Race A' },
-          scope: { projectId, label: 'Race A Proj' },
-          approvers: ['u-pm-old'],
-        },
-        data: {},
+        subject: { type: 'timesheet', id: subjectId, label: 'Race A' },
+        scope: { projectId, label: 'Race A Proj' },
+        scopeRevision: 2,
+        approvers: ['u-pm-old'],
       });
 
       const reassignCmd = new IngestApprovalCommand({
-        id: randomUUID(),
-        type: 'project',
-        action: 'manager_changed',
-        version: 1,
-        source: 'w-resource-management',
-        occurredAt: tReassign.toISOString(),
-        correlationId: 'corr-race-a-re',
-        actor: { type: 'user', id: 'u-admin' },
-        approval: {
-          intent: 'reassign',
-          scope: { projectId, label: 'Race A Proj' },
-          approvers: ['u-pm-new'],
-        },
-        data: {},
+        kind: 'reassign_approvers',
+        scope: { projectId, label: 'Race A Proj' },
+        scopeRevision: 3,
+        approvers: ['u-pm-new'],
       });
 
       const reqPromise = approvalUow.run(async () => {
@@ -1384,12 +1877,11 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       const storedReq = await approvals.findOne({ 'subject.id': subjectId });
       const storedScope = await scopes.findOne({ _id: projectId as any });
       expect(storedScope?.approvers).toEqual(['u-pm-new']);
+      expect(storedScope?.revision).toBe(3);
       expect(storedReq?.status).toBe('pending');
       expect(storedReq?.approvers).toEqual(['u-pm-new']);
       expect(storedReq).not.toBeNull();
-      expect((storedReq!.approversAt as Date).toISOString()).toBe(
-        tReassign.toISOString(),
-      );
+      expect(storedReq!.approversRevision).toBe(3);
       expect(reassignWriteConflicts).toBeGreaterThanOrEqual(1);
     }
 
@@ -1400,7 +1892,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       await scopes.insertOne({
         _id: projectId as any,
         approvers: ['u-pm-old'],
-        occurredAt: tSeed,
+        revision: 1,
       });
 
       const reassignWroteScope = deferred();
@@ -1418,7 +1910,8 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       const instrumentedReassignRequests: ApprovalRequestRepositoryPort = {
         ...realRequests,
         findById: realRequests.findById.bind(realRequests),
-        findPendingBySubject: realRequests.findPendingBySubject.bind(realRequests),
+        findPendingBySubject:
+          realRequests.findPendingBySubject.bind(realRequests),
         insert: realRequests.insert.bind(realRequests),
         decideIfPending: realRequests.decideIfPending.bind(realRequests),
         list: realRequests.list.bind(realRequests),
@@ -1458,38 +1951,21 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       );
 
       const reassignCmd = new IngestApprovalCommand({
-        id: randomUUID(),
-        type: 'project',
-        action: 'manager_changed',
-        version: 1,
-        source: 'w-resource-management',
-        occurredAt: tReassign.toISOString(),
-        correlationId: 'corr-race-b-re',
-        actor: { type: 'user', id: 'u-admin' },
-        approval: {
-          intent: 'reassign',
-          scope: { projectId, label: 'Race B Proj' },
-          approvers: ['u-pm-new'],
-        },
-        data: {},
+        kind: 'reassign_approvers',
+        scope: { projectId, label: 'Race B Proj' },
+        scopeRevision: 3,
+        approvers: ['u-pm-new'],
       });
 
       const requestCmd = new IngestApprovalCommand({
-        id: randomUUID(),
-        type: 'timesheet',
-        action: 'submitted',
-        version: 1,
+        kind: 'create_request',
+        sourceEventId: randomUUID(),
         source: 'w-resource-management',
-        occurredAt: tRequest.toISOString(),
-        correlationId: 'corr-race-b-req',
         actor: { type: 'user', id: 'u-member' },
-        approval: {
-          intent: 'request',
-          subject: { type: 'timesheet', id: subjectId, label: 'Race B' },
-          scope: { projectId, label: 'Race B Proj' },
-          approvers: ['u-pm-old'],
-        },
-        data: {},
+        subject: { type: 'timesheet', id: subjectId, label: 'Race B' },
+        scope: { projectId, label: 'Race B Proj' },
+        scopeRevision: 2,
+        approvers: ['u-pm-old'],
       });
 
       const reassignPromise = approvalUow
@@ -1523,12 +1999,11 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       const storedReq = await approvals.findOne({ 'subject.id': subjectId });
       const storedScope = await scopes.findOne({ _id: projectId as any });
       expect(storedScope?.approvers).toEqual(['u-pm-new']);
+      expect(storedScope?.revision).toBe(3);
       expect(storedReq?.status).toBe('pending');
       expect(storedReq?.approvers).toEqual(['u-pm-new']);
       expect(storedReq).not.toBeNull();
-      expect((storedReq!.approversAt as Date).toISOString()).toBe(
-        tReassign.toISOString(),
-      );
+      expect(storedReq!.approversRevision).toBe(3);
       expect(requestWriteConflicts).toBeGreaterThanOrEqual(1);
     }
 
@@ -1553,7 +2028,8 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       const instrumentedReassignRequests: ApprovalRequestRepositoryPort = {
         ...realRequests,
         findById: realRequests.findById.bind(realRequests),
-        findPendingBySubject: realRequests.findPendingBySubject.bind(realRequests),
+        findPendingBySubject:
+          realRequests.findPendingBySubject.bind(realRequests),
         insert: realRequests.insert.bind(realRequests),
         decideIfPending: realRequests.decideIfPending.bind(realRequests),
         list: realRequests.list.bind(realRequests),
@@ -1569,9 +2045,11 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       const instrumentedRequestRequests: ApprovalRequestRepositoryPort = {
         ...realRequests,
         findById: realRequests.findById.bind(realRequests),
-        findPendingBySubject: realRequests.findPendingBySubject.bind(realRequests),
+        findPendingBySubject:
+          realRequests.findPendingBySubject.bind(realRequests),
         decideIfPending: realRequests.decideIfPending.bind(realRequests),
-        reassignPendingByScope: realRequests.reassignPendingByScope.bind(realRequests),
+        reassignPendingByScope:
+          realRequests.reassignPendingByScope.bind(realRequests),
         list: realRequests.list.bind(realRequests),
         insert: async (record) => {
           if (requestAttempts === 1) {
@@ -1601,38 +2079,21 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       );
 
       const reassignCmd = new IngestApprovalCommand({
-        id: randomUUID(),
-        type: 'project',
-        action: 'manager_changed',
-        version: 1,
-        source: 'w-resource-management',
-        occurredAt: tReassign.toISOString(),
-        correlationId: 'corr-race-new-re',
-        actor: { type: 'user', id: 'u-admin' },
-        approval: {
-          intent: 'reassign',
-          scope: { projectId, label: 'Brand New Proj' },
-          approvers: ['u-pm-new'],
-        },
-        data: {},
+        kind: 'reassign_approvers',
+        scope: { projectId, label: 'Brand New Proj' },
+        scopeRevision: 2,
+        approvers: ['u-pm-new'],
       });
 
       const requestCmd = new IngestApprovalCommand({
-        id: randomUUID(),
-        type: 'timesheet',
-        action: 'submitted',
-        version: 1,
+        kind: 'create_request',
+        sourceEventId: randomUUID(),
         source: 'w-resource-management',
-        occurredAt: tRequest.toISOString(),
-        correlationId: 'corr-race-new-req',
         actor: { type: 'user', id: 'u-pm-old' },
-        approval: {
-          intent: 'request',
-          subject: { type: 'timesheet', id: subjectId, label: 'Old PM Req' },
-          scope: { projectId, label: 'Brand New Proj' },
-          approvers: ['u-pm-old'],
-        },
-        data: {},
+        subject: { type: 'timesheet', id: subjectId, label: 'Old PM Req' },
+        scope: { projectId, label: 'Brand New Proj' },
+        scopeRevision: 1,
+        approvers: ['u-pm-old'],
       });
 
       const reassignPromise = approvalUow
@@ -1668,9 +2129,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       expect(storedReq?.decision).toBeUndefined();
       expect(storedReq?.approvers).toEqual(['u-pm-new']);
       expect(storedReq).not.toBeNull();
-      expect((storedReq!.approversAt as Date).toISOString()).toBe(
-        tReassign.toISOString(),
-      );
+      expect(storedReq!.approversRevision).toBe(2);
       expect(publishedApproved).not.toHaveBeenCalled();
       expect(requestWriteConflicts).toBeGreaterThanOrEqual(1);
     }

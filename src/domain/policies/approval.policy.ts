@@ -12,31 +12,28 @@ import {
 } from '../models/approval-request';
 
 export function resolveEffectiveApprovers(
-  eventApprovers: readonly string[],
-  eventOccurredAt: Date,
+  requestApprovers: readonly string[],
+  requestRevision: number,
   scopeRecord: ApprovalScopeApproversRecord | null,
-): { approvers: string[]; approversAt: Date } {
-  if (
-    scopeRecord &&
-    scopeRecord.occurredAt.getTime() > eventOccurredAt.getTime()
-  ) {
+): { approvers: string[]; approversRevision: number } {
+  if (scopeRecord && scopeRecord.revision > requestRevision) {
     return {
       approvers: [...scopeRecord.approvers],
-      approversAt: scopeRecord.occurredAt,
+      approversRevision: scopeRecord.revision,
     };
   }
   return {
-    approvers: [...eventApprovers],
-    approversAt: eventOccurredAt,
+    approvers: [...requestApprovers],
+    approversRevision: requestRevision,
   };
 }
 
 export function shouldApplyReassign(
-  eventOccurredAt: Date,
+  incomingRevision: number,
   existingScope: ApprovalScopeApproversRecord | null,
 ): boolean {
   if (!existingScope) return true;
-  return eventOccurredAt.getTime() > existingScope.occurredAt.getTime();
+  return incomingRevision > existingScope.revision;
 }
 
 export function canActorSelfApprove(
@@ -56,7 +53,7 @@ export function buildApprovalRequestRecord(params: {
   sourceEventId: string;
   source: string;
   approvers: readonly string[];
-  approversAt: Date;
+  approversRevision?: number;
   autoApprove: boolean;
   now: Date;
 }): ApprovalRequestRecord {
@@ -83,7 +80,9 @@ export function buildApprovalRequestRecord(params: {
     sourceEventId: params.sourceEventId,
     source: params.source,
     approvers: [...params.approvers],
-    approversAt: params.approversAt,
+    ...(params.approversRevision !== undefined
+      ? { approversRevision: params.approversRevision }
+      : {}),
     status: autoApproved ? 'approved' : 'pending',
     ...(autoApproved
       ? {
@@ -192,7 +191,9 @@ export function toApprovalRequestView(
     sourceEventId: doc.sourceEventId,
     source: doc.source,
     approvers: [...doc.approvers],
-    approversAt: toIso(doc.approversAt),
+    ...(doc.approversRevision !== undefined
+      ? { approversRevision: doc.approversRevision }
+      : {}),
     status: doc.status,
     ...(doc.decision !== undefined
       ? {

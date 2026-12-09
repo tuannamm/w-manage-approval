@@ -10,7 +10,7 @@ export function createApprovalRequestSchema(collection: string): Schema {
       sourceEventId: { type: String, required: true },
       source: { type: String, required: true },
       approvers: { type: [String], required: true },
-      approversAt: { type: Date, required: true },
+      approversRevision: { type: Number, required: false },
       status: {
         type: String,
         enum: ['pending', 'approved', 'rejected'],
@@ -34,7 +34,7 @@ export function createApprovalScopeSchema(collection: string): Schema {
     {
       _id: { type: String, required: true },
       approvers: { type: [String], required: false },
-      occurredAt: { type: Date, required: false },
+      revision: { type: Number, required: false },
       lockSeq: { type: Number, required: false },
     },
     {

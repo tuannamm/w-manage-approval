@@ -146,12 +146,12 @@ export class MongoApprovalRequestRepository
       {
         'scope.projectId': params.projectId,
         status: 'pending',
-        approversAt: { $lt: params.approversAt },
+        approversRevision: { $lt: params.approversRevision },
       },
       {
         $set: {
           approvers: [...params.approvers],
-          approversAt: params.approversAt,
+          approversRevision: params.approversRevision,
           updatedAt: params.updatedAt,
         },
         $inc: { version: 1 },

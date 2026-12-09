@@ -7,7 +7,7 @@ import { createApprovalScopeSchema } from './approval-request.schema';
 interface StoredScopeDocument {
   _id: string;
   approvers?: string[];
-  occurredAt?: Date;
+  revision?: number;
   lockSeq?: number;
 }
 
@@ -17,14 +17,16 @@ function toScopeRecord(
   if (
     !doc ||
     !Array.isArray(doc.approvers) ||
-    !(doc.occurredAt instanceof Date)
+    typeof doc.revision !== 'number' ||
+    !Number.isInteger(doc.revision) ||
+    doc.revision < 1
   ) {
     return null;
   }
   return {
     _id: doc._id,
     approvers: doc.approvers,
-    occurredAt: doc.occurredAt,
+    revision: doc.revision,
   };
 }
 
@@ -107,7 +109,7 @@ export class MongoApprovalScopeRepository
         {
           $set: {
             approvers: [...record.approvers],
-            occurredAt: record.occurredAt,
+            revision: record.revision,
           },
           $inc: { lockSeq: 1 },
         },

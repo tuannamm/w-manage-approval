@@ -1,4 +1,3 @@
-import type { ConsumedEnvelope } from '@lib-infrastructure/events';
 import { NonRetryableError } from '@lib-infrastructure/rabbitmq';
 import type {
   ApprovalRequestRecord,
@@ -14,21 +13,35 @@ import type {
 import {
   IngestApprovalCommand,
   IngestApprovalHandler,
+  type IngestApprovalInput,
 } from './ingest-approval.command';
 
-function makeEnvelope(
-  overrides: Partial<ConsumedEnvelope<Record<string, unknown>>> = {},
-): ConsumedEnvelope<Record<string, unknown>> {
+type CreateInput = Extract<IngestApprovalInput, { kind: 'create_request' }>;
+type ReassignInput = Extract<
+  IngestApprovalInput,
+  { kind: 'reassign_approvers' }
+>;
+
+function makeCreateInput(overrides: Partial<CreateInput> = {}): CreateInput {
   return {
-    id: 'evt-1',
-    type: 'timesheet',
-    action: 'submitted',
-    version: 1,
+    kind: 'create_request',
+    sourceEventId: 'cmd-1',
     source: 'w-resource-management',
-    occurredAt: '2026-12-08T10:00:00.000Z',
-    correlationId: 'corr-1',
     actor: { type: 'user', id: 'u-member' },
-    data: { timesheetId: 'ts-1' },
+    subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+    approvers: ['u-pm'],
+    ...overrides,
+  };
+}
+
+function makeReassignInput(
+  overrides: Partial<ReassignInput> = {},
+): ReassignInput {
+  return {
+    kind: 'reassign_approvers',
+    scope: { projectId: 'proj-1', label: 'Core' },
+    scopeRevision: 2,
+    approvers: ['u-new'],
     ...overrides,
   };
 }
@@ -74,39 +87,39 @@ describe('IngestApprovalHandler', () => {
     );
   });
 
-  it('ignores events without an approval block', async () => {
-    await handler.execute(new IngestApprovalCommand(makeEnvelope()));
-    expect(requests.findPendingBySubject).not.toHaveBeenCalled();
-    expect(requests.insert).not.toHaveBeenCalled();
-    expect(scopes.upsert).not.toHaveBeenCalled();
-  });
+  it('throws NonRetryableError when scopeRevision invariants are violated', async () => {
+    for (const bad of [
+      makeCreateInput({
+        scope: { projectId: 'proj-1', label: 'Core' },
+      }),
+      makeCreateInput({
+        scope: { projectId: 'proj-1', label: 'Core' },
+        scopeRevision: 0,
+      }),
+      makeCreateInput({
+        scope: { projectId: 'proj-1', label: 'Core' },
+        scopeRevision: -1,
+      }),
+      makeCreateInput({
+        scope: { projectId: 'proj-1', label: 'Core' },
+        scopeRevision: 1.5,
+      }),
+      makeCreateInput({
+        scopeRevision: 1,
+      }),
+    ]) {
+      await expect(
+        handler.execute(new IngestApprovalCommand(bad)),
+      ).rejects.toBeInstanceOf(NonRetryableError);
+    }
 
-  it('throws NonRetryableError when approval block is malformed', async () => {
-    const bad = makeEnvelope({
-      approval: {
-        intent: 'request',
-        subject: { type: 'timesheet', id: '', label: 'Bad' },
-        approvers: ['u-pm'],
-      },
-    });
-    await expect(
-      handler.execute(new IngestApprovalCommand(bad)),
-    ).rejects.toBeInstanceOf(NonRetryableError);
-    expect(requests.insert).not.toHaveBeenCalled();
-  });
-
-  it('throws NonRetryableError when occurredAt is not a valid date', async () => {
-    const bad = makeEnvelope({
-      occurredAt: 'not-a-date',
-      approval: {
-        intent: 'request',
-        subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
-        approvers: ['u-pm'],
-      },
-    });
-    await expect(
-      handler.execute(new IngestApprovalCommand(bad)),
-    ).rejects.toBeInstanceOf(NonRetryableError);
+    for (const badRev of [0, -1, 1.5]) {
+      await expect(
+        handler.execute(
+          new IngestApprovalCommand(makeReassignInput({ scopeRevision: badRev })),
+        ),
+      ).rejects.toBeInstanceOf(NonRetryableError);
+    }
   });
 
   it('ignores request when a pending request already exists for the same subject', async () => {
@@ -114,17 +127,7 @@ describe('IngestApprovalHandler', () => {
       _id: 'existing-req',
     } as ApprovalRequestRecord);
 
-    await handler.execute(
-      new IngestApprovalCommand(
-        makeEnvelope({
-          approval: {
-            intent: 'request',
-            subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
-            approvers: ['u-pm'],
-          },
-        }),
-      ),
-    );
+    await handler.execute(new IngestApprovalCommand(makeCreateInput()));
 
     expect(requests.insert).not.toHaveBeenCalled();
     expect(authz.hasPermission).not.toHaveBeenCalled();
@@ -134,13 +137,9 @@ describe('IngestApprovalHandler', () => {
   it('creates pending request for regular user and checks approvals:decide via RPC', async () => {
     await handler.execute(
       new IngestApprovalCommand(
-        makeEnvelope({
-          approval: {
-            intent: 'request',
-            subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
-            scope: { projectId: 'proj-1', label: 'Core' },
-            approvers: ['u-pm'],
-          },
+        makeCreateInput({
+          scope: { projectId: 'proj-1', label: 'Core' },
+          scopeRevision: 1,
         }),
       ),
     );
@@ -155,8 +154,9 @@ describe('IngestApprovalHandler', () => {
         _id: 'req-1',
         status: 'pending',
         approvers: ['u-pm'],
+        approversRevision: 1,
         requestedBy: { type: 'user', id: 'u-member' },
-        sourceEventId: 'evt-1',
+        sourceEventId: 'cmd-1',
         source: 'w-resource-management',
         version: 1,
       }),
@@ -164,15 +164,66 @@ describe('IngestApprovalHandler', () => {
     expect(events.publishApproved).not.toHaveBeenCalled();
   });
 
+  it('checks approvals:decide via RPC when approvers is empty (stays pending if false, auto-approves if true)', async () => {
+    await handler.execute(
+      new IngestApprovalCommand(
+        makeCreateInput({
+          subject: { type: 'timesheet', id: 'ts-empty-1', label: 'Week 49' },
+          approvers: [],
+        }),
+      ),
+    );
+
+    expect(authz.hasPermission).toHaveBeenCalledWith(
+      'u-member',
+      'approvals:decide',
+    );
+    expect(requests.insert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        _id: 'req-1',
+        status: 'pending',
+        approvers: [],
+      }),
+    );
+    expect(events.publishApproved).not.toHaveBeenCalled();
+
+    authz.hasPermission.mockResolvedValueOnce(true);
+    await handler.execute(
+      new IngestApprovalCommand(
+        makeCreateInput({
+          actor: { type: 'user', id: 'u-senior' },
+          subject: { type: 'timesheet', id: 'ts-empty-2', label: 'Week 50' },
+          approvers: [],
+        }),
+      ),
+    );
+
+    expect(authz.hasPermission).toHaveBeenLastCalledWith(
+      'u-senior',
+      'approvals:decide',
+    );
+    expect(requests.insert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        _id: 'req-2',
+        status: 'approved',
+        approvers: [],
+        decision: { by: 'u-senior', at: fixedNow, auto: true },
+      }),
+    );
+    expect(events.publishApproved).toHaveBeenCalledWith({
+      requestId: 'req-2',
+      subject: { type: 'timesheet', id: 'ts-empty-2', label: 'Week 50' },
+      requestedBy: { type: 'user', id: 'u-senior' },
+      decidedBy: 'u-senior',
+      auto: true,
+    });
+  });
+
   it('does not touch scope repository for requests without scope', async () => {
     await handler.execute(
       new IngestApprovalCommand(
-        makeEnvelope({
-          approval: {
-            intent: 'request',
-            subject: { type: 'expense', id: 'exp-1', label: 'No scope' },
-            approvers: ['u-pm'],
-          },
+        makeCreateInput({
+          subject: { type: 'expense', id: 'exp-1', label: 'No scope' },
         }),
       ),
     );
@@ -188,24 +239,19 @@ describe('IngestApprovalHandler', () => {
     );
   });
 
-  it('uses newer approval_scope_approvers when reassign arrived before older request', async () => {
-    const newerAt = new Date('2026-12-08T10:15:00.000Z');
+  it('uses higher revision approval_scope_approvers when reassign arrived before lower-revision request', async () => {
     scopes.lockAndFindByProjectId.mockResolvedValue({
       _id: 'proj-1',
       approvers: ['u-pm-new'],
-      occurredAt: newerAt,
+      revision: 3,
     } as ApprovalScopeApproversRecord);
 
     await handler.execute(
       new IngestApprovalCommand(
-        makeEnvelope({
-          occurredAt: '2026-12-08T10:00:00.000Z',
-          approval: {
-            intent: 'request',
-            subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
-            scope: { projectId: 'proj-1', label: 'Core' },
-            approvers: ['u-pm-old'],
-          },
+        makeCreateInput({
+          scope: { projectId: 'proj-1', label: 'Core' },
+          scopeRevision: 1,
+          approvers: ['u-pm-old'],
         }),
       ),
     );
@@ -213,7 +259,7 @@ describe('IngestApprovalHandler', () => {
     expect(requests.insert).toHaveBeenCalledWith(
       expect.objectContaining({
         approvers: ['u-pm-new'],
-        approversAt: newerAt,
+        approversRevision: 3,
       }),
     );
   });
@@ -221,14 +267,11 @@ describe('IngestApprovalHandler', () => {
   it('auto-approves without calling authz RPC when user actor is in effective approvers', async () => {
     await handler.execute(
       new IngestApprovalCommand(
-        makeEnvelope({
+        makeCreateInput({
           actor: { type: 'user', id: 'u-pm' },
-          approval: {
-            intent: 'request',
-            subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
-            scope: { projectId: 'proj-1', label: 'Core' },
-            approvers: ['u-pm'],
-          },
+          scope: { projectId: 'proj-1', label: 'Core' },
+          scopeRevision: 1,
+          approvers: ['u-pm'],
         }),
       ),
     );
@@ -255,13 +298,10 @@ describe('IngestApprovalHandler', () => {
 
     await handler.execute(
       new IngestApprovalCommand(
-        makeEnvelope({
+        makeCreateInput({
           actor: { type: 'user', id: 'u-senior' },
-          approval: {
-            intent: 'request',
-            subject: { type: 'timesheet', id: 'ts-2', label: 'Week 49' },
-            approvers: ['u-pm'],
-          },
+          subject: { type: 'timesheet', id: 'ts-2', label: 'Week 49' },
+          approvers: ['u-pm'],
         }),
       ),
     );
@@ -291,12 +331,8 @@ describe('IngestApprovalHandler', () => {
     const err = await handler
       .execute(
         new IngestApprovalCommand(
-          makeEnvelope({
-            approval: {
-              intent: 'request',
-              subject: { type: 'timesheet', id: 'ts-3', label: 'Week 49' },
-              approvers: ['u-pm'],
-            },
+          makeCreateInput({
+            subject: { type: 'timesheet', id: 'ts-3', label: 'Week 49' },
           }),
         ),
       )
@@ -310,13 +346,10 @@ describe('IngestApprovalHandler', () => {
   it('never auto-approves system actors and does not call authz RPC', async () => {
     await handler.execute(
       new IngestApprovalCommand(
-        makeEnvelope({
+        makeCreateInput({
           actor: { type: 'system', id: 'w-scheduler' },
-          approval: {
-            intent: 'request',
-            subject: { type: 'timesheet', id: 'ts-4', label: 'Week 49' },
-            approvers: ['w-scheduler'],
-          },
+          subject: { type: 'timesheet', id: 'ts-4', label: 'Week 49' },
+          approvers: ['w-scheduler'],
         }),
       ),
     );
@@ -331,22 +364,18 @@ describe('IngestApprovalHandler', () => {
     expect(events.publishApproved).not.toHaveBeenCalled();
   });
 
-  it('applies reassign when newer than stored scope record and updates pending requests', async () => {
+  it('applies reassign when revision is strictly greater than stored scope record and updates pending requests', async () => {
     scopes.lockAndFindByProjectId.mockResolvedValue({
       _id: 'proj-1',
       approvers: ['u-old'],
-      occurredAt: new Date('2026-12-08T09:00:00.000Z'),
+      revision: 1,
     });
 
     await handler.execute(
       new IngestApprovalCommand(
-        makeEnvelope({
-          occurredAt: '2026-12-08T10:00:00.000Z',
-          approval: {
-            intent: 'reassign',
-            scope: { projectId: 'proj-1', label: 'Core' },
-            approvers: ['u-new'],
-          },
+        makeReassignInput({
+          scopeRevision: 2,
+          approvers: ['u-new'],
         }),
       ),
     );
@@ -354,35 +383,33 @@ describe('IngestApprovalHandler', () => {
     expect(scopes.upsert).toHaveBeenCalledWith({
       _id: 'proj-1',
       approvers: ['u-new'],
-      occurredAt: new Date('2026-12-08T10:00:00.000Z'),
+      revision: 2,
     });
     expect(requests.reassignPendingByScope).toHaveBeenCalledWith({
       projectId: 'proj-1',
       approvers: ['u-new'],
-      approversAt: new Date('2026-12-08T10:00:00.000Z'),
+      approversRevision: 2,
       updatedAt: fixedNow,
     });
   });
 
-  it('ignores stale reassign older than or equal to stored scope record', async () => {
+  it('ignores stale reassign with revision less than or equal to stored scope record', async () => {
     scopes.lockAndFindByProjectId.mockResolvedValue({
       _id: 'proj-1',
       approvers: ['u-new'],
-      occurredAt: new Date('2026-12-08T10:00:00.000Z'),
+      revision: 3,
     });
 
-    await handler.execute(
-      new IngestApprovalCommand(
-        makeEnvelope({
-          occurredAt: '2026-12-08T09:30:00.000Z',
-          approval: {
-            intent: 'reassign',
-            scope: { projectId: 'proj-1', label: 'Core' },
+    for (const staleRev of [2, 3]) {
+      await handler.execute(
+        new IngestApprovalCommand(
+          makeReassignInput({
+            scopeRevision: staleRev,
             approvers: ['u-stale'],
-          },
-        }),
-      ),
-    );
+          }),
+        ),
+      );
+    }
 
     expect(scopes.upsert).not.toHaveBeenCalled();
     expect(requests.reassignPendingByScope).not.toHaveBeenCalled();

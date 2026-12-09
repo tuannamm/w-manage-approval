@@ -24,69 +24,56 @@ const mkActor = (userId: string, ...permissions: string[]): GatewayActor => ({
 
 describe('approval domain policies', () => {
   describe('resolveEffectiveApprovers', () => {
-    it('uses event approvers when no scope record exists', () => {
-      const occurredAt = new Date('2026-12-08T10:00:00.000Z');
-      expect(resolveEffectiveApprovers(['pm-1'], occurredAt, null)).toEqual({
+    it('uses request approvers and revision when no scope record exists', () => {
+      expect(resolveEffectiveApprovers(['pm-1'], 2, null)).toEqual({
         approvers: ['pm-1'],
-        approversAt: occurredAt,
+        approversRevision: 2,
       });
     });
 
-    it('uses event approvers when scope record is older or equal', () => {
-      const t1 = new Date('2026-12-08T10:00:00.000Z');
-      const t2 = new Date('2026-12-08T10:05:00.000Z');
+    it('uses request approvers when scope record revision is older or equal', () => {
       expect(
-        resolveEffectiveApprovers(['pm-2'], t2, {
+        resolveEffectiveApprovers(['pm-2'], 2, {
           _id: 'proj-1',
           approvers: ['pm-1'],
-          occurredAt: t1,
+          revision: 1,
         }),
-      ).toEqual({ approvers: ['pm-2'], approversAt: t2 });
+      ).toEqual({ approvers: ['pm-2'], approversRevision: 2 });
 
       expect(
-        resolveEffectiveApprovers(['pm-2'], t2, {
+        resolveEffectiveApprovers(['pm-2'], 2, {
           _id: 'proj-1',
           approvers: ['pm-1'],
-          occurredAt: t2,
+          revision: 2,
         }),
-      ).toEqual({ approvers: ['pm-2'], approversAt: t2 });
+      ).toEqual({ approvers: ['pm-2'], approversRevision: 2 });
     });
 
-    it('uses newer scope record approvers when reassign arrived before older request', () => {
-      const olderRequestAt = new Date('2026-12-08T10:00:00.000Z');
-      const newerReassignAt = new Date('2026-12-08T10:05:00.000Z');
+    it('uses higher scope record approvers and revision when reassign arrived before older-revision request', () => {
       expect(
-        resolveEffectiveApprovers(['pm-old'], olderRequestAt, {
+        resolveEffectiveApprovers(['pm-old'], 1, {
           _id: 'proj-1',
           approvers: ['pm-new'],
-          occurredAt: newerReassignAt,
+          revision: 3,
         }),
-      ).toEqual({ approvers: ['pm-new'], approversAt: newerReassignAt });
+      ).toEqual({ approvers: ['pm-new'], approversRevision: 3 });
     });
   });
 
   describe('shouldApplyReassign', () => {
     it('returns true when no existing scope record exists', () => {
-      expect(
-        shouldApplyReassign(new Date('2026-12-08T10:00:00.000Z'), null),
-      ).toBe(true);
+      expect(shouldApplyReassign(1, null)).toBe(true);
     });
 
-    it('returns true only when incoming occurredAt is strictly newer', () => {
+    it('returns true only when incoming revision is strictly greater', () => {
       const existing = {
         _id: 'proj-1',
         approvers: ['pm-1'],
-        occurredAt: new Date('2026-12-08T10:00:00.000Z'),
+        revision: 5,
       };
-      expect(
-        shouldApplyReassign(new Date('2026-12-08T09:59:59.000Z'), existing),
-      ).toBe(false);
-      expect(
-        shouldApplyReassign(new Date('2026-12-08T10:00:00.000Z'), existing),
-      ).toBe(false);
-      expect(
-        shouldApplyReassign(new Date('2026-12-08T10:00:01.000Z'), existing),
-      ).toBe(true);
+      expect(shouldApplyReassign(4, existing)).toBe(false);
+      expect(shouldApplyReassign(5, existing)).toBe(false);
+      expect(shouldApplyReassign(6, existing)).toBe(true);
     });
   });
 
@@ -118,7 +105,6 @@ describe('approval domain policies', () => {
 
   describe('buildApprovalRequestRecord', () => {
     const now = new Date('2026-12-08T10:10:00.000Z');
-    const approversAt = new Date('2026-12-08T10:00:00.000Z');
 
     it('builds a pending request when autoApprove is false', () => {
       const rec = buildApprovalRequestRecord({
@@ -129,12 +115,13 @@ describe('approval domain policies', () => {
         sourceEventId: 'evt-1',
         source: 'w-resource-management',
         approvers: ['u-pm'],
-        approversAt,
+        approversRevision: 1,
         autoApprove: false,
         now,
       });
       expect(rec.status).toBe('pending');
       expect(rec.decision).toBeUndefined();
+      expect(rec.approversRevision).toBe(1);
       expect(rec.version).toBe(1);
     });
 
@@ -146,13 +133,13 @@ describe('approval domain policies', () => {
         sourceEventId: 'evt-2',
         source: 'w-resource-management',
         approvers: ['u-pm'],
-        approversAt,
         autoApprove: true,
         now,
       });
       expect(rec.status).toBe('approved');
       expect(rec.decision).toEqual({ by: 'u-pm', at: now, auto: true });
       expect(rec.scope).toBeUndefined();
+      expect(rec.approversRevision).toBeUndefined();
     });
 
     it('forces pending status if requestedBy is system even if autoApprove=true is passed', () => {
@@ -163,7 +150,6 @@ describe('approval domain policies', () => {
         sourceEventId: 'evt-3',
         source: 'w-cron',
         approvers: ['u-pm'],
-        approversAt,
         autoApprove: true,
         now,
       });
@@ -269,7 +255,7 @@ describe('approval domain policies', () => {
         sourceEventId: 'evt-1',
         source: 'w-resource-management',
         approvers: ['u-pm'],
-        approversAt: now,
+        approversRevision: 3,
         autoApprove: true,
         now,
       });
@@ -281,7 +267,7 @@ describe('approval domain policies', () => {
         sourceEventId: 'evt-1',
         source: 'w-resource-management',
         approvers: ['u-pm'],
-        approversAt: '2026-12-08T10:10:00.000Z',
+        approversRevision: 3,
         status: 'approved',
         decision: {
           by: 'u-pm',
