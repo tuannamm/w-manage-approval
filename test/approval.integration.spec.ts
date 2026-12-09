@@ -1,5 +1,4 @@
 import 'reflect-metadata';
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   createServer as createHttpServer,
@@ -45,10 +44,9 @@ import {
   getDatabaseConnectionToken,
 } from '@lib-infrastructure/database';
 import {
-  startMongoReplicaSet,
-  withDatabaseName,
-  type MongoReplicaSetHandle,
-} from '@lib-infrastructure/database/testing';
+  acquireTestInfra,
+  type TestInfraScope,
+} from '@lib-infrastructure/jest-preset/test-infra';
 import {
   BaseCommand,
   CommandBus,
@@ -90,13 +88,6 @@ import {
   APPROVAL_REQUEST_REPOSITORY,
   APPROVAL_SCOPE_REPOSITORY,
 } from '../src/bootstrap/tokens';
-
-const docker = (...args: string[]) =>
-  execFileSync('docker', args, {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 60_000,
-  }).trim();
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -254,8 +245,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
   let authzTransientFailures = 0;
   let authzCalls = 0;
 
-  let mongoHandle: MongoReplicaSetHandle | undefined;
-  let rabbitContainer: string | undefined;
+  let infra: TestInfraScope | undefined;
   let amqpConn: amqp.ChannelModel | undefined;
   let amqpChannel: amqp.Channel | undefined;
   let registryServer: HttpServer | undefined;
@@ -347,51 +337,14 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
   }
 
   beforeAll(async () => {
-    mongoHandle = await startMongoReplicaSet({ label: tag });
-    try {
-      docker('rename', mongoHandle.containerId, `${tag}-mongo`);
-    } catch {
-      // Keep original name if rename is not supported.
-    }
-    const mongoUri = withDatabaseName(
-      mongoHandle.uri,
-      'approval_integration',
-    );
-    const senderMongoUri = withDatabaseName(
-      mongoHandle.uri,
-      'approval_sender_integration',
-    );
-
-    rabbitContainer = docker(
-      'run',
-      '--detach',
-      '--rm',
-      '--name',
-      `${tag}-rmq`,
-      '--label',
-      `ao.session=${tag}`,
-      '--publish',
-      '127.0.0.1::5672',
-      'rabbitmq:3.13-management',
-    );
-    const rabbitPort = docker('port', rabbitContainer, '5672/tcp')
-      .split(':')
-      .at(-1);
-    const rabbitUri = `amqp://127.0.0.1:${rabbitPort}`;
-
-    const deadline = Date.now() + 90_000;
-    while (true) {
-      try {
-        const conn = await amqp.connect(rabbitUri, { timeout: 2000 });
-        await conn.close();
-        break;
-      } catch (error) {
-        if (Date.now() >= deadline) {
-          throw new Error(`RabbitMQ did not become ready: ${error}`);
-        }
-        await delay(500);
-      }
-    }
+    infra = await acquireTestInfra({
+      project: 'w-manage-approval',
+      suite: 'approval-integration',
+      services: ['mongo', 'rabbitmq'],
+    });
+    const mongoUri = infra.mongo!.uri;
+    const senderMongoUri = infra.mongo!.databaseUri('sender');
+    const rabbitUri = infra.rabbitmq!.uri;
 
     amqpConn = await amqp.connect(rabbitUri);
     amqpConn.on('error', () => undefined);
@@ -644,6 +597,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     resetDecoratedOutgoingCommands();
     resetDecoratedIntegrationEvents();
 
+    let closeTimeout: ReturnType<typeof setTimeout> | undefined;
     try {
       rpcClient?.close();
       await senderApp?.close();
@@ -656,43 +610,16 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       }
       await Promise.race([
         (async () => {
-          await amqpChannel?.deleteQueue(observerQueue).catch(() => undefined);
-          await amqpChannel
-            ?.deleteQueue(createdObserverQueue)
-            .catch(() => undefined);
-          await amqpChannel?.deleteQueue(queue).catch(() => undefined);
-          await amqpChannel?.deleteQueue(dlq).catch(() => undefined);
-          await amqpChannel
-            ?.deleteQueue(`${queue}.retry.200ms`)
-            .catch(() => undefined);
-          await amqpChannel
-            ?.deleteQueue(`${queue}.retry.400ms`)
-            .catch(() => undefined);
-          await amqpChannel?.deleteQueue(senderQueue).catch(() => undefined);
-          await amqpChannel
-            ?.deleteQueue(`${senderQueue}.dlq`)
-            .catch(() => undefined);
-          await amqpChannel?.deleteExchange(dlx).catch(() => undefined);
-          await amqpChannel
-            ?.deleteExchange(`${senderQueue}.dlx`)
-            .catch(() => undefined);
-          await amqpChannel?.deleteExchange(exchange).catch(() => undefined);
           await amqpChannel?.close().catch(() => undefined);
           await amqpConn?.close().catch(() => undefined);
         })(),
-        delay(2000),
+        new Promise<void>((resolve) => {
+          closeTimeout = setTimeout(resolve, 2000);
+        }),
       ]);
     } finally {
-      if (mongoHandle) {
-        await mongoHandle.stop().catch(() => undefined);
-      }
-      if (rabbitContainer) {
-        try {
-          docker('rm', '--force', rabbitContainer);
-        } catch {
-          // already removed
-        }
-      }
+      clearTimeout(closeTimeout);
+      await infra?.cleanup();
     }
   }, 30_000);
 

@@ -16,8 +16,7 @@
     "test:watch": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --watch",
     "test:cov": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --coverage --runInBand",
     "test:debug": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --inspect-brk --config jest.config.cjs --runInBand",
-    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --runInBand",
-    "test:e2e": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.e2e.config.cjs --runInBand --passWithNoTests"
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --runInBand"
   },
   "dependencies": {
     "@lib-infrastructure/core": "^0.0.1",
@@ -64,24 +63,10 @@
     "targets": {
       "test": {
         "dependsOn": [],
-        "cache": false
+        "cache": true
       },
       "test:integration": {
         "dependsOn": [],
-        "cache": false
-      },
-      "test:e2e": {
-        "dependsOn": [
-          "build",
-          {
-            "projects": [
-              "service-discovery",
-              "w-authorization",
-              "api-gateway"
-            ],
-            "target": "build"
-          }
-        ],
         "cache": false
       },
       "test:cov": {
