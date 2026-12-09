@@ -4,7 +4,10 @@ import {
   createServer as createHttpServer,
   type Server as HttpServer,
 } from 'node:http';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer as createNetServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Controller, Module, type INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { CqrsModule } from '@nestjs/cqrs';
@@ -36,7 +39,7 @@ import {
   type ValidationArguments,
 } from 'class-validator';
 import type { Collection, Connection } from 'mongoose';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, NEVER, throwError } from 'rxjs';
 import { RequestContext, type EventActor } from '@lib-infrastructure/core';
 import {
   DatabaseModule,
@@ -245,11 +248,19 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
   let authzTransientFailures = 0;
   let authzCalls = 0;
 
+  // Stub pre-approval check callee: idempotent per requestId (like the real one).
+  type StubMode = 'allow' | 'deny' | 'hang' | 'flaky';
+  const precheckModes = new Map<string, StubMode>();
+  const precheckCalls: Array<Record<string, unknown>> = [];
+  const precheckReservations = new Map<string, string>();
+  const precheckFlakyFailed = new Set<string>();
+
   let infra: TestInfraScope | undefined;
   let amqpConn: amqp.ChannelModel | undefined;
   let amqpChannel: amqp.Channel | undefined;
   let registryServer: HttpServer | undefined;
   let authzApp: INestApplication | undefined;
+  let precheckApp: INestApplication | undefined;
   let approvalApp: INestApplication | undefined;
   let senderApp: INestApplication | undefined;
   let rpcClient: ClientProxy | undefined;
@@ -386,6 +397,55 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     await authzApp.startAllMicroservices();
     const authzPort = (authzTcp.unwrap() as any).address().port as number;
 
+    @Controller()
+    class StubPrecheckController {
+      @MessagePattern('stub.precheck.check')
+      check(
+        @Payload()
+        input: {
+          requestId: string;
+          subject: { type: string; id: string };
+          deciderId: string;
+          user?: { sub: string };
+        },
+      ) {
+        precheckCalls.push(input as unknown as Record<string, unknown>);
+        const mode = precheckModes.get(input.subject.id) ?? 'allow';
+        if (mode === 'hang') return NEVER;
+        if (mode === 'flaky' && !precheckFlakyFailed.has(input.requestId)) {
+          precheckFlakyFailed.add(input.requestId);
+          return throwError(() => new Error('transient callee failure'));
+        }
+        if (mode === 'deny') {
+          return {
+            allowed: false,
+            reason: 'BUDGET_EXCEEDED',
+            details: { overMinutes: 45, message: 'free text must be dropped' },
+          };
+        }
+        // Reservation keyed by requestId: a second call is a no-op.
+        if (!precheckReservations.has(input.requestId)) {
+          precheckReservations.set(input.requestId, input.deciderId);
+        }
+        return { allowed: true };
+      }
+    }
+
+    @Module({ controllers: [StubPrecheckController] })
+    class StubPrecheckModule {}
+
+    precheckApp = await NestFactory.create(StubPrecheckModule, {
+      logger: false,
+      abortOnError: false,
+    });
+    const precheckTcp = precheckApp.connectMicroservice<MicroserviceOptions>({
+      transport: Transport.TCP,
+      options: { host: '127.0.0.1', port: 0 },
+    });
+    await precheckApp.init();
+    await precheckApp.startAllMicroservices();
+    const precheckPort = (precheckTcp.unwrap() as any).address().port as number;
+
     const registeredServices: Array<{ service: string; patterns: string[] }> =
       [];
     const registryPort = await freePort();
@@ -401,6 +461,13 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
                 host: '127.0.0.1',
                 port: authzPort,
                 patterns: ['authorization.users.hasPermission'],
+              },
+              {
+                id: 'precheck-stub-1',
+                service: 'w-precheck-stub',
+                host: '127.0.0.1',
+                port: precheckPort,
+                patterns: ['stub.precheck.check'],
               },
             ],
           }),
@@ -462,6 +529,24 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     process.env.APPROVAL_SCOPE_COLLECTION = scopeCollection;
     process.env.REGISTRY_URL = registryUrl;
     process.env.HEALTH_PORT = String(await freePort());
+    const precheckConfigPath = join(
+      mkdtempSync(join(tmpdir(), 'approval-precheck-')),
+      'precheck.json',
+    );
+    writeFileSync(
+      precheckConfigPath,
+      JSON.stringify({
+        'precheck-demo': {
+          service: 'w-precheck-stub',
+          pattern: 'stub.precheck.check',
+          timeoutMs: 500,
+          retries: 1,
+        },
+      }),
+    );
+    process.env.APPROVAL_PRECHECK_CONFIG = precheckConfigPath;
+    process.env.APPROVAL_STATUS_CALLERS =
+      'system:status-reader,system:status-auditor';
 
     approvalApp = await NestFactory.create(
       AppModule.forRoot({ relay: { intervalMs: 40, batchSize: 10 } }),
@@ -487,6 +572,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
         'approval.mine.list',
         'approval.list',
         'approval.get',
+        'approval.requests.status',
         'approval.approve',
         'approval.reject',
       ]),
@@ -603,6 +689,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       await senderApp?.close();
       await approvalApp?.close();
       await authzApp?.close();
+      await precheckApp?.close();
       if (registryServer) {
         await new Promise<void>((resolve) =>
           registryServer!.close(() => resolve()),
@@ -627,6 +714,10 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     allowedDecideUsers.clear();
     authzTransientFailures = 0;
     authzCalls = 0;
+    precheckModes.clear();
+    precheckCalls.length = 0;
+    precheckReservations.clear();
+    precheckFlakyFailed.clear();
     await Promise.all([
       approvals.deleteMany({}),
       scopes.deleteMany({}),
@@ -2344,5 +2435,178 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     expect(
       await outbox.countDocuments({ routingKey: 'approval_request.created' }),
     ).toBe(2);
+  });
+  describe('configurable pre-approval check', () => {
+    const subjectType = 'precheck-demo';
+
+    async function seed(subjectId: string, mode?: StubMode): Promise<string> {
+      if (mode) precheckModes.set(subjectId, mode);
+      await sendCommand(
+        { type: 'user', id: 'u-member' },
+        () =>
+          new TestCreateApprovalRequestCommandCtor({
+            subject: { type: subjectType, id: subjectId, label: subjectId },
+            scope: { projectId: `proj-${subjectId}`, label: 'P' },
+            scopeRevision: 1,
+            approvers: ['u-pm-1', 'u-pm-2'],
+          }),
+        `corr-${subjectId}`,
+      );
+      const doc = await until(() =>
+        approvals.findOne({ 'subject.id': subjectId }),
+      );
+      return String(doc._id);
+    }
+
+    const approve = (user: string, id: string) =>
+      rpc<ApprovalRequestView>(
+        'approval.approve',
+        gatewayPayload(user, [], { id }),
+      );
+
+    it('allowed: commits and sends the contract payload with a system actor', async () => {
+      const id = await seed('pc-allow');
+      const view = await approve('u-pm-1', id);
+      expect(view.status).toBe('approved');
+      expect(precheckCalls).toHaveLength(1);
+      expect(precheckCalls[0]).toMatchObject({
+        requestId: id,
+        subject: { type: subjectType, id: 'pc-allow' },
+        deciderId: 'u-pm-1',
+        user: { sub: 'system:w-manage-approval' },
+      });
+      expect(precheckReservations.get(id)).toBe('u-pm-1');
+    });
+
+    it('denied: 409 APPROVAL_PRECHECK_REJECTED with fixed reason, bounded details, nothing committed; reject skips the check', async () => {
+      const id = await seed('pc-deny', 'deny');
+      await expect(approve('u-pm-1', id)).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'APPROVAL_PRECHECK_REJECTED',
+        details: { reason: 'BUDGET_EXCEEDED', details: { overMinutes: 45 } },
+      });
+      const stored = await approvals.findOne({ _id: id as never });
+      expect(stored?.status).toBe('pending');
+      expect(await outbox.countDocuments({})).toBe(
+        await outbox.countDocuments({ routingKey: 'approval_request.created' }),
+      );
+
+      const callsBefore = precheckCalls.length;
+      const rejected = await rpc<ApprovalRequestView>(
+        'approval.reject',
+        gatewayPayload('u-pm-1', [], { id, note: 'over budget' }),
+      );
+      expect(rejected.status).toBe('rejected');
+      expect(precheckCalls).toHaveLength(callsBefore);
+    });
+
+    it('timeout: 503 DEPENDENCY_UNAVAILABLE (retryable), request stays pending, then succeeds once callee recovers', async () => {
+      const id = await seed('pc-hang', 'hang');
+      await expect(approve('u-pm-1', id)).rejects.toMatchObject({
+        statusCode: 503,
+        code: 'DEPENDENCY_UNAVAILABLE',
+        details: { retryable: true },
+      });
+      expect(precheckCalls).toHaveLength(2); // first attempt + 1 retry
+      expect((await approvals.findOne({ _id: id as never }))?.status).toBe(
+        'pending',
+      );
+
+      precheckModes.set('pc-hang', 'allow');
+      expect((await approve('u-pm-1', id)).status).toBe('approved');
+    }, 30_000);
+
+    it('idempotent retry: transient callee failure is retried and reserves exactly once', async () => {
+      const id = await seed('pc-flaky', 'flaky');
+      const view = await approve('u-pm-1', id);
+      expect(view.status).toBe('approved');
+      expect(precheckCalls).toHaveLength(2);
+      expect(precheckReservations.size).toBe(1);
+    });
+
+    it('two deciders approving at once: one decision (409 ALREADY_DECIDED for the loser), reservation keyed by requestId stays single', async () => {
+      const id = await seed('pc-race');
+      const results = await Promise.allSettled([
+        approve('u-pm-1', id),
+        approve('u-pm-2', id),
+      ]);
+      const ok = results.filter((r) => r.status === 'fulfilled');
+      const failed = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      expect(ok).toHaveLength(1);
+      expect(failed).toHaveLength(1);
+      expect(failed[0].reason).toMatchObject({
+        statusCode: 409,
+        code: 'ALREADY_DECIDED',
+      });
+      expect(precheckReservations.size).toBe(1);
+      expect(
+        await approvals.countDocuments({ 'subject.id': 'pc-race', status: 'approved' }),
+      ).toBe(1);
+    });
+
+    it('approval.requests.status: allows configured callers only, returning pending/approved/rejected/not_found and refusing humans and unlisted services', async () => {
+      const pendingId = await seed('pc-status-pending');
+      const approvedId = await seed('pc-status-approved');
+      const rejectedId = await seed('pc-status-rejected');
+
+      await approve('u-pm-1', approvedId);
+      await rpc<ApprovalRequestView>(
+        'approval.reject',
+        gatewayPayload('u-pm-1', [], { id: rejectedId, note: 'nope' }),
+      );
+
+      for (const unauthorizedSub of [
+        'u-pm-1',
+        'u-outsider',
+        'system:unconfigured-service',
+      ]) {
+        await expect(
+          rpc('approval.requests.status', {
+            requestId: pendingId,
+            user: {
+              sub: unauthorizedSub,
+              iss: 'http://localhost:8081/realms/pm',
+              permissions: [APPROVAL_READ_ALL_PERMISSION, APPROVAL_DECIDE_PERMISSION],
+            },
+          }),
+        ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+      }
+
+      const systemCall = (requestId: string) =>
+        rpc<{ status: string }>('approval.requests.status', {
+          requestId,
+          user: {
+            sub: 'system:status-reader',
+            iss: 'w-status-reader',
+            permissions: [],
+          },
+        });
+
+      await expect(systemCall(pendingId)).resolves.toEqual({ status: 'pending' });
+      await expect(systemCall(approvedId)).resolves.toEqual({ status: 'approved' });
+      await expect(systemCall(rejectedId)).resolves.toEqual({ status: 'rejected' });
+      await expect(systemCall(randomUUID())).resolves.toEqual({
+        status: 'not_found',
+      });
+    });
+
+    it('subject types without a configured check approve exactly as before (no RPC)', async () => {
+      await sendCommand(
+        { type: 'user', id: 'u-member' },
+        () =>
+          new TestCreateApprovalRequestCommandCtor({
+            subject: { type: 'expense', id: 'pc-none', label: 'x' },
+            scope: { projectId: 'proj-pc-none', label: 'P' },
+            scopeRevision: 1,
+            approvers: ['u-pm-1'],
+          }),
+        'corr-pc-none',
+      );
+      const doc = await until(() => approvals.findOne({ 'subject.id': 'pc-none' }));
+      expect((await approve('u-pm-1', String(doc._id))).status).toBe('approved');
+      expect(precheckCalls).toHaveLength(0);
+    });
   });
 });

@@ -2,9 +2,14 @@ import { Inject } from '@nestjs/common';
 import { QueryHandler, type IQueryHandler } from '@nestjs/cqrs';
 import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
 import type { Page } from '@lib-infrastructure/pagination';
-import { APPROVAL_REQUEST_REPOSITORY } from '../../bootstrap/tokens';
+import type { ApprovalConfig } from '../../bootstrap/config';
+import {
+  APPROVAL_CONFIG,
+  APPROVAL_REQUEST_REPOSITORY,
+} from '../../bootstrap/tokens';
 import {
   APPROVAL_DECIDE_PERMISSION,
+  type ApprovalRequestStatusView,
   type ApprovalRequestView,
 } from '../../domain/models/approval-request';
 import {
@@ -43,6 +48,13 @@ export class GetApprovalQuery {
   constructor(
     readonly actor: GatewayActor,
     readonly id: string,
+  ) {}
+}
+
+export class GetApprovalStatusQuery {
+  constructor(
+    readonly actor: GatewayActor,
+    readonly requestId: string,
   ) {}
 }
 
@@ -127,5 +139,36 @@ export class GetApprovalHandler
       );
     }
     return toApprovalRequestView(existing);
+  }
+}
+
+@QueryHandler(GetApprovalStatusQuery)
+export class GetApprovalStatusHandler
+  implements IQueryHandler<GetApprovalStatusQuery, ApprovalRequestStatusView>
+{
+  constructor(
+    @Inject(APPROVAL_REQUEST_REPOSITORY)
+    private readonly requests: ApprovalRequestRepositoryPort,
+    @Inject(APPROVAL_CONFIG)
+    private readonly config: Pick<ApprovalConfig, 'statusCallers'>,
+  ) {}
+
+  async execute(
+    query: GetApprovalStatusQuery,
+  ): Promise<ApprovalRequestStatusView> {
+    if (!this.config.statusCallers.has(query.actor.userId)) {
+      throw new ApplicationError(
+        'FORBIDDEN',
+        'Caller is not allowed to query approval request status',
+      );
+    }
+    const requestId = query.requestId.trim();
+    if (!requestId || requestId.length > 200) {
+      throw new ApplicationError('VALIDATION_ERROR', 'requestId is required', {
+        fields: ['requestId'],
+      });
+    }
+    const existing = await this.requests.findById(requestId);
+    return { status: existing ? existing.status : 'not_found' };
   }
 }

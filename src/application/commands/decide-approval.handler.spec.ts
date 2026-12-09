@@ -5,8 +5,10 @@ import {
   APPROVAL_READ_ALL_PERMISSION,
   type ApprovalRequestRecord,
 } from '../../domain/models/approval-request';
+import { ApplicationError } from '../errors/application-error';
 import type {
   ApprovalEventPublisherPort,
+  ApprovalPrecheckPort,
   ApprovalRequestRepositoryPort,
 } from '../ports/approval.ports';
 import {
@@ -48,6 +50,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
   let uow: { run: jest.Mock };
   let requests: jest.Mocked<ApprovalRequestRepositoryPort>;
   let events: jest.Mocked<ApprovalEventPublisherPort>;
+  let precheck: jest.Mocked<ApprovalPrecheckPort>;
   let approveHandler: ApproveApprovalHandler;
   let rejectHandler: RejectApprovalHandler;
 
@@ -66,17 +69,20 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       publishApproved: jest.fn(),
       publishRejected: jest.fn(),
     };
+    precheck = { check: jest.fn().mockResolvedValue({ kind: 'skipped' }) };
     approveHandler = new ApproveApprovalHandler(
       uow as unknown as UnitOfWork,
       requests,
       events,
       { now: () => now },
+      precheck,
     );
     rejectHandler = new RejectApprovalHandler(
       uow as unknown as UnitOfWork,
       requests,
       events,
       { now: () => now },
+      precheck,
     );
   });
 
@@ -231,5 +237,117 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       ),
     ).rejects.toMatchObject({ code: 'ALREADY_DECIDED' });
     expect(events.publishApproved).not.toHaveBeenCalled();
+  });
+  describe('pre-approval check', () => {
+    const approvedRecord = (pending: ApprovalRequestRecord) => ({
+      ...pending,
+      status: 'approved' as const,
+      decision: { by: 'u-pm', at: now, auto: false },
+      updatedAt: now,
+      version: 2,
+    });
+
+    it('runs the check after permission check with decider and subject, then commits', async () => {
+      const pending = makePending();
+      requests.findById.mockResolvedValue(pending);
+      precheck.check.mockResolvedValue({ kind: 'allowed' });
+      requests.decideIfPending.mockResolvedValue(approvedRecord(pending));
+
+      await approveHandler.execute(
+        new ApproveApprovalCommand(actor('u-pm'), pending._id),
+      );
+
+      expect(precheck.check).toHaveBeenCalledWith({
+        requestId: pending._id,
+        subject: { type: 'timesheet', id: 'ts-1' },
+        deciderId: 'u-pm',
+      });
+      expect(requests.decideIfPending).toHaveBeenCalledTimes(1);
+      expect(events.publishApproved).toHaveBeenCalledTimes(1);
+    });
+
+    it('409 APPROVAL_PRECHECK_REJECTED passes reason + details and never commits', async () => {
+      const pending = makePending();
+      requests.findById.mockResolvedValue(pending);
+      precheck.check.mockResolvedValue({
+        kind: 'denied',
+        reason: 'BUDGET_EXCEEDED',
+        details: { overMinutes: 30 },
+      });
+
+      await expect(
+        approveHandler.execute(
+          new ApproveApprovalCommand(actor('u-pm'), pending._id),
+        ),
+      ).rejects.toMatchObject({
+        code: 'APPROVAL_PRECHECK_REJECTED',
+        details: { reason: 'BUDGET_EXCEEDED', details: { overMinutes: 30 } },
+      });
+      expect(requests.decideIfPending).not.toHaveBeenCalled();
+      expect(events.publishApproved).not.toHaveBeenCalled();
+    });
+
+    it('propagates unavailable (503) without committing', async () => {
+      const pending = makePending();
+      requests.findById.mockResolvedValue(pending);
+      precheck.check.mockRejectedValue(
+        new ApplicationError('DEPENDENCY_UNAVAILABLE', 'down'),
+      );
+
+      await expect(
+        approveHandler.execute(
+          new ApproveApprovalCommand(actor('u-pm'), pending._id),
+        ),
+      ).rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
+      expect(requests.decideIfPending).not.toHaveBeenCalled();
+    });
+
+    it('does not call the check for forbidden deciders or already decided requests', async () => {
+      const pending = makePending();
+      requests.findById.mockResolvedValue(pending);
+      await expect(
+        approveHandler.execute(
+          new ApproveApprovalCommand(actor('u-other'), pending._id),
+        ),
+      ).rejects.toBeDefined();
+      requests.findById.mockResolvedValue(
+        makePending({ status: 'approved' }),
+      );
+      await expect(
+        approveHandler.execute(
+          new ApproveApprovalCommand(actor('u-pm'), pending._id),
+        ),
+      ).rejects.toMatchObject({ code: 'ALREADY_DECIDED' });
+      expect(precheck.check).not.toHaveBeenCalled();
+    });
+
+    it('never calls the check on reject', async () => {
+      const pending = makePending();
+      requests.findById.mockResolvedValue(pending);
+      requests.decideIfPending.mockResolvedValue({
+        ...approvedRecord(pending),
+        status: 'rejected',
+        decision: { by: 'u-pm', at: now, note: 'No', auto: false },
+      });
+
+      await rejectHandler.execute(
+        new RejectApprovalCommand(actor('u-pm'), pending._id, 'No'),
+      );
+      expect(precheck.check).not.toHaveBeenCalled();
+    });
+
+    it('loser of a concurrent approve gets ALREADY_DECIDED after its (idempotent) check', async () => {
+      const pending = makePending();
+      requests.findById.mockResolvedValue(pending);
+      precheck.check.mockResolvedValue({ kind: 'allowed' });
+      requests.decideIfPending.mockResolvedValue(null);
+
+      await expect(
+        approveHandler.execute(
+          new ApproveApprovalCommand(actor('u-pm'), pending._id),
+        ),
+      ).rejects.toMatchObject({ code: 'ALREADY_DECIDED' });
+      expect(events.publishApproved).not.toHaveBeenCalled();
+    });
   });
 });

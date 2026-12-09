@@ -81,6 +81,29 @@ export interface AuthorizationCheckerPort {
   hasPermission(userId: string, permission: string): Promise<boolean>;
 }
 
+export interface ApprovalPrecheckInput {
+  readonly requestId: string;
+  readonly subject: { readonly type: string; readonly id: string };
+  readonly deciderId: string;
+}
+
+export type ApprovalPrecheckOutcome =
+  | { readonly kind: 'skipped' }
+  | { readonly kind: 'allowed' }
+  | {
+      readonly kind: 'denied';
+      readonly reason: string;
+      readonly details?: Record<string, unknown>;
+    };
+
+/**
+ * Optional pre-approval check. Implementations must throw
+ * ApplicationError('DEPENDENCY_UNAVAILABLE') when the outcome is unknown.
+ */
+export interface ApprovalPrecheckPort {
+  check(input: ApprovalPrecheckInput): Promise<ApprovalPrecheckOutcome>;
+}
+
 export interface ApprovalCreatedPayload {
   readonly requestId: string;
   readonly subject: ApprovalSubject;

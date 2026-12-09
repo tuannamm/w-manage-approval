@@ -5,6 +5,7 @@ import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
 import {
   APPROVAL_CLOCK,
   APPROVAL_EVENT_PUBLISHER,
+  APPROVAL_PRECHECK,
   APPROVAL_REQUEST_REPOSITORY,
 } from '../../bootstrap/tokens';
 import type {
@@ -21,6 +22,7 @@ import { ApplicationError } from '../errors/application-error';
 import type {
   ApprovalClockPort,
   ApprovalEventPublisherPort,
+  ApprovalPrecheckPort,
   ApprovalRequestRepositoryPort,
   TransactionRunnerPort,
 } from '../ports/approval.ports';
@@ -50,6 +52,7 @@ async function decideApproval(params: {
   requests: ApprovalRequestRepositoryPort;
   events: ApprovalEventPublisherPort;
   clock: ApprovalClockPort;
+  precheck: ApprovalPrecheckPort;
 }): Promise<ApprovalRequestView> {
   const noteCheck = normalizeDecisionNote(params.decision, params.rawNote);
   if (!noteCheck.ok) {
@@ -85,6 +88,29 @@ async function decideApproval(params: {
         'ALREADY_DECIDED',
         'Approval request has already been decided',
       );
+    }
+
+    // Approve only: configurable pre-approval check, after the permission
+    // check and before anything is committed. The callee is idempotent per
+    // requestId, so a losing concurrent decider's call is a no-op for it.
+    if (params.decision === 'approved') {
+      const outcome = await params.precheck.check({
+        requestId: existing._id,
+        subject: { type: existing.subject.type, id: existing.subject.id },
+        deciderId: params.actor.userId,
+      });
+      if (outcome.kind === 'denied') {
+        throw new ApplicationError(
+          'APPROVAL_PRECHECK_REJECTED',
+          'Approval pre-check rejected the request',
+          {
+            reason: outcome.reason,
+            ...(outcome.details !== undefined
+              ? { details: outcome.details }
+              : {}),
+          },
+        );
+      }
     }
 
     const now = params.clock.now();
@@ -148,6 +174,8 @@ export class ApproveApprovalHandler
     private readonly events: ApprovalEventPublisherPort,
     @Inject(APPROVAL_CLOCK)
     private readonly clock: ApprovalClockPort,
+    @Inject(APPROVAL_PRECHECK)
+    private readonly precheck: ApprovalPrecheckPort,
   ) {}
 
   execute(command: ApproveApprovalCommand): Promise<ApprovalRequestView> {
@@ -160,6 +188,7 @@ export class ApproveApprovalHandler
       requests: this.requests,
       events: this.events,
       clock: this.clock,
+      precheck: this.precheck,
     });
   }
 }
@@ -176,6 +205,8 @@ export class RejectApprovalHandler
     private readonly events: ApprovalEventPublisherPort,
     @Inject(APPROVAL_CLOCK)
     private readonly clock: ApprovalClockPort,
+    @Inject(APPROVAL_PRECHECK)
+    private readonly precheck: ApprovalPrecheckPort,
   ) {}
 
   execute(command: RejectApprovalCommand): Promise<ApprovalRequestView> {
@@ -188,6 +219,7 @@ export class RejectApprovalHandler
       requests: this.requests,
       events: this.events,
       clock: this.clock,
+      precheck: this.precheck,
     });
   }
 }

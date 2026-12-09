@@ -2,7 +2,10 @@ import { Controller, UseFilters } from '@nestjs/common';
 import { CommandBus, QueryBus } from '@nestjs/cqrs';
 import { MessagePattern, Payload } from '@nestjs/microservices';
 import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
-import { CurrentActor } from '@lib-infrastructure/gateway-rpc/worker';
+import {
+  CurrentActor,
+  RequestId,
+} from '@lib-infrastructure/gateway-rpc/worker';
 import type { Page } from '@lib-infrastructure/pagination';
 import {
   ApproveApprovalCommand,
@@ -10,11 +13,15 @@ import {
 } from '../../application/commands/decide-approval.command';
 import {
   GetApprovalQuery,
+  GetApprovalStatusQuery,
   ListAllApprovalsQuery,
   ListInboxApprovalsQuery,
   ListMineApprovalsQuery,
 } from '../../application/queries/approval.queries';
-import type { ApprovalRequestView } from '../../domain/models/approval-request';
+import type {
+  ApprovalRequestStatusView,
+  ApprovalRequestView,
+} from '../../domain/models/approval-request';
 import {
   ApproveApprovalInput,
   GetApprovalInput,
@@ -61,6 +68,20 @@ export class ApprovalRpcController {
     @CurrentActor() actor: GatewayActor,
   ): Promise<ApprovalRequestView> {
     return this.queryBus.execute(new GetApprovalQuery(actor, input.id));
+  }
+
+  /**
+   * Internal status lookup for system actors only (no gateway route).
+   * Remains generic across all approval subject types.
+   */
+  @MessagePattern('approval.requests.status')
+  status(
+    @CurrentActor() actor: GatewayActor,
+    @RequestId() requestId: string | undefined,
+  ): Promise<ApprovalRequestStatusView> {
+    return this.queryBus.execute(
+      new GetApprovalStatusQuery(actor, requestId ?? ''),
+    );
   }
 
   @MessagePattern('approval.approve')

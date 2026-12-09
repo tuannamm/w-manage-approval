@@ -8,6 +8,8 @@ import type { ApprovalRequestRepositoryPort } from '../ports/approval.ports';
 import {
   GetApprovalHandler,
   GetApprovalQuery,
+  GetApprovalStatusHandler,
+  GetApprovalStatusQuery,
   ListAllApprovalsHandler,
   ListAllApprovalsQuery,
   ListInboxApprovalsHandler,
@@ -150,5 +152,68 @@ describe('approval query handlers', () => {
     await expect(
       handler.execute(new GetApprovalQuery(actor('u-outsider'), doc._id)),
     ).rejects.toMatchObject({ code: 'APPROVAL_NOT_FOUND' });
+  });
+
+  it('GetApprovalStatusHandler defaults to denying everyone and enforces configured allowlist', async () => {
+    const denyAllHandler = new GetApprovalStatusHandler(requests, {
+      statusCallers: new Set(),
+    });
+    for (const caller of [
+      actor('system:w-resource-management'),
+      actor('system:unconfigured-service'),
+      actor('u-member'),
+      actor('u-sm', APPROVAL_DECIDE_PERMISSION),
+      actor('u-admin', APPROVAL_READ_ALL_PERMISSION),
+    ]) {
+      await expect(
+        denyAllHandler.execute(new GetApprovalStatusQuery(caller, 'req-1')),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+
+    const handler = new GetApprovalStatusHandler(requests, {
+      statusCallers: new Set(['system:caller-a', 'system:caller-b']),
+    });
+    const allowedActor = actor('system:caller-a');
+
+    for (const unauthorized of [
+      actor('u-member'),
+      actor('u-sm', APPROVAL_DECIDE_PERMISSION),
+      actor('u-admin', APPROVAL_READ_ALL_PERMISSION),
+      actor('system:unconfigured-service'),
+    ]) {
+      await expect(
+        handler.execute(new GetApprovalStatusQuery(unauthorized, 'req-1')),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+
+    await expect(
+      handler.execute(new GetApprovalStatusQuery(allowedActor, '   ')),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    requests.findById.mockResolvedValueOnce(null);
+    await expect(
+      handler.execute(new GetApprovalStatusQuery(allowedActor, 'missing-req')),
+    ).resolves.toEqual({ status: 'not_found' });
+
+    const ts = new Date('2026-12-08T09:00:00.000Z');
+    for (const status of ['pending', 'approved', 'rejected'] as const) {
+      requests.findById.mockResolvedValueOnce({
+        _id: `req-${status}`,
+        subject: { type: 'arbitrary_subject', id: 's-1', label: 'Any' },
+        requestedBy: { type: 'user', id: 'u-1' },
+        sourceEventId: 'evt-1',
+        source: 'any-service',
+        approvers: [],
+        status,
+        createdAt: ts,
+        updatedAt: ts,
+        version: 1,
+      });
+      await expect(
+        handler.execute(
+          new GetApprovalStatusQuery(allowedActor, `req-${status}`),
+        ),
+      ).resolves.toEqual({ status });
+    }
   });
 });

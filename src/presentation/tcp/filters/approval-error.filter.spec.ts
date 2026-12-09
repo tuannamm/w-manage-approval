@@ -8,6 +8,7 @@ describe('mapApprovalError', () => {
     ['FORBIDDEN', 403],
     ['APPROVAL_NOT_FOUND', 404],
     ['ALREADY_DECIDED', 409],
+    ['APPROVAL_PRECHECK_REJECTED', 409],
     ['DEPENDENCY_UNAVAILABLE', 503],
   ] as const)('maps ApplicationError %s to HTTP %d', (code, statusCode) => {
     const mapped = mapApprovalError(

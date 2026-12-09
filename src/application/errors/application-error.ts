@@ -3,6 +3,7 @@ export type ApplicationErrorCode =
   | 'FORBIDDEN'
   | 'APPROVAL_NOT_FOUND'
   | 'ALREADY_DECIDED'
+  | 'APPROVAL_PRECHECK_REJECTED'
   | 'DEPENDENCY_UNAVAILABLE';
 
 export class ApplicationError extends Error {

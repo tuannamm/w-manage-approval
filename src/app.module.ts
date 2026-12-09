@@ -24,6 +24,7 @@ import {
 import { IngestApprovalHandler } from './application/commands/ingest-approval.command';
 import {
   GetApprovalHandler,
+  GetApprovalStatusHandler,
   ListAllApprovalsHandler,
   ListInboxApprovalsHandler,
   ListMineApprovalsHandler,
@@ -37,6 +38,7 @@ import {
   APPROVAL_CONFIG,
   APPROVAL_EVENT_PUBLISHER,
   APPROVAL_ID_GENERATOR,
+  APPROVAL_PRECHECK,
   APPROVAL_REQUEST_REPOSITORY,
   APPROVAL_SCOPE_REPOSITORY,
   AUTHORIZATION_CHECKER,
@@ -49,6 +51,7 @@ import {
 } from './infrastructure/events/approval-decision.events';
 import { MongoApprovalRequestRepository } from './infrastructure/persistence/mongoose/approval-request.repository';
 import { MongoApprovalScopeRepository } from './infrastructure/persistence/mongoose/approval-scope.repository';
+import { ServiceApprovalPrecheck } from './infrastructure/rpc/approval-precheck.client';
 import { ServiceAuthorizationChecker } from './infrastructure/rpc/authorization.client';
 import { ApprovalPresentationModule } from './presentation/tcp/approval-presentation.module';
 
@@ -158,6 +161,15 @@ export class AppModule {
           useFactory: (config: ApprovalConfig) =>
             new ServiceAuthorizationChecker(config.registryUrl),
         },
+        {
+          provide: APPROVAL_PRECHECK,
+          inject: [APPROVAL_CONFIG],
+          useFactory: (config: ApprovalConfig) =>
+            new ServiceApprovalPrecheck(
+              config.registryUrl,
+              config.precheckRules,
+            ),
+        },
         OutboxApprovalEventPublisher,
         {
           provide: APPROVAL_EVENT_PUBLISHER,
@@ -178,6 +190,7 @@ export class AppModule {
         ListMineApprovalsHandler,
         ListAllApprovalsHandler,
         GetApprovalHandler,
+        GetApprovalStatusHandler,
       ],
     };
   }

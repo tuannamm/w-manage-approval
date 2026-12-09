@@ -8,6 +8,12 @@ export const MAX_APPROVAL_APPROVERS = 50;
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 
+export type ApprovalRequestStatus = ApprovalStatus | 'not_found';
+
+export interface ApprovalRequestStatusView {
+  readonly status: ApprovalRequestStatus;
+}
+
 export interface ApprovalSubject {
   readonly type: string;
   readonly id: string;
