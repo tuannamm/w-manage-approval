@@ -1,3 +1,7 @@
+import {
+  ApprovalRequest,
+  ApprovalScopeApprovers,
+} from '../../domain/models/approval-request.aggregate';
 import { Inject } from '@nestjs/common';
 import { CommandHandler, type ICommandHandler } from '@nestjs/cqrs';
 import type { EventActor } from '@lib-infrastructure/core';
@@ -15,12 +19,7 @@ import {
   type ApprovalScope,
   type ApprovalSubject,
 } from '../../domain/models/approval-request';
-import {
-  buildApprovalRequestRecord,
-  canActorSelfApprove,
-  resolveEffectiveApprovers,
-  shouldApplyReassign,
-} from '../../domain/policies/approval.policy';
+import { resolveEffectiveApprovers } from '../../domain/policies/approval.policy';
 import type {
   ApprovalClockPort,
   ApprovalEventPublisherPort,
@@ -48,18 +47,15 @@ export type IngestApprovalInput =
       readonly approvers: readonly string[];
     };
 
-function isValidScopeRevision(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1;
-}
-
 export class IngestApprovalCommand {
   constructor(readonly input: IngestApprovalInput) {}
 }
 
 @CommandHandler(IngestApprovalCommand)
-export class IngestApprovalHandler
-  implements ICommandHandler<IngestApprovalCommand, void>
-{
+export class IngestApprovalHandler implements ICommandHandler<
+  IngestApprovalCommand,
+  void
+> {
   constructor(
     @Inject(APPROVAL_REQUEST_REPOSITORY)
     private readonly requests: ApprovalRequestRepositoryPort,
@@ -79,20 +75,25 @@ export class IngestApprovalHandler
     const { input } = command;
 
     if (input.kind === 'reassign_approvers') {
-      if (!isValidScopeRevision(input.scopeRevision)) {
+      if (!ApprovalScopeApprovers.isValidRevision(input.scopeRevision)) {
         throw new NonRetryableError('invalid-scope-revision');
       }
       const existingScope = await this.scopes.lockAndFindByProjectId(
         input.scope.projectId,
       );
-      if (!shouldApplyReassign(input.scopeRevision, existingScope)) {
+      const scope =
+        existingScope ??
+        ApprovalScopeApprovers.create(
+          input.scope.projectId,
+          input.approvers,
+          input.scopeRevision,
+        );
+      if (
+        existingScope &&
+        !scope.reassign(input.approvers, input.scopeRevision)
+      )
         return;
-      }
-      await this.scopes.upsert({
-        _id: input.scope.projectId,
-        approvers: [...input.approvers],
-        revision: input.scopeRevision,
-      });
+      await this.scopes.upsert(scope);
       await this.requests.reassignPendingByScope({
         projectId: input.scope.projectId,
         approvers: [...input.approvers],
@@ -102,7 +103,10 @@ export class IngestApprovalHandler
       return;
     }
 
-    if (input.scope !== undefined && !isValidScopeRevision(input.scopeRevision)) {
+    if (
+      input.scope !== undefined &&
+      !ApprovalScopeApprovers.isValidRevision(input.scopeRevision)
+    ) {
       throw new NonRetryableError('invalid-scope-revision');
     }
     if (input.scope === undefined && input.scopeRevision !== undefined) {
@@ -143,13 +147,8 @@ export class IngestApprovalHandler
       );
     }
 
-    const autoApprove = canActorSelfApprove(
-      input.actor,
-      approvers,
-      hasDecidePermission,
-    );
     const now = this.clock.now();
-    const record = buildApprovalRequestRecord({
+    const record = ApprovalRequest.create({
       id: this.ids.next(),
       subject: input.subject,
       scope: input.scope,
@@ -158,7 +157,7 @@ export class IngestApprovalHandler
       source: input.source,
       approvers,
       approversRevision,
-      autoApprove,
+      hasDecidePermission,
       now,
     });
 
@@ -166,7 +165,7 @@ export class IngestApprovalHandler
 
     if (record.status === 'approved' && record.decision) {
       this.events.publishApproved({
-        requestId: record._id,
+        requestId: record.id,
         subject: record.subject,
         ...(record.scope !== undefined ? { scope: record.scope } : {}),
         requestedBy: record.requestedBy,
@@ -175,7 +174,7 @@ export class IngestApprovalHandler
       });
     } else if (record.status === 'pending') {
       this.events.publishCreated({
-        requestId: record._id,
+        requestId: record.id,
         subject: record.subject,
         ...(record.scope !== undefined ? { scope: record.scope } : {}),
         requestedBy: record.requestedBy,

@@ -59,16 +59,19 @@ export class GetApprovalStatusQuery {
 }
 
 @QueryHandler(ListInboxApprovalsQuery)
-export class ListInboxApprovalsHandler
-  implements IQueryHandler<ListInboxApprovalsQuery, Page<ApprovalRequestView>>
-{
+export class ListInboxApprovalsHandler implements IQueryHandler<
+  ListInboxApprovalsQuery,
+  Page<ApprovalRequestView>
+> {
   constructor(
     @Inject(APPROVAL_REQUEST_REPOSITORY)
     private readonly requests: ApprovalRequestRepositoryPort,
   ) {}
 
-  execute(query: ListInboxApprovalsQuery): Promise<Page<ApprovalRequestView>> {
-    return this.requests.list(
+  async execute(
+    query: ListInboxApprovalsQuery,
+  ): Promise<Page<ApprovalRequestView>> {
+    const page = await this.requests.list(
       {
         kind: 'inbox',
         actorId: query.actor.userId,
@@ -76,33 +79,39 @@ export class ListInboxApprovalsHandler
       },
       query.filter,
     );
+    return { ...page, items: page.items.map(toApprovalRequestView) };
   }
 }
 
 @QueryHandler(ListMineApprovalsQuery)
-export class ListMineApprovalsHandler
-  implements IQueryHandler<ListMineApprovalsQuery, Page<ApprovalRequestView>>
-{
+export class ListMineApprovalsHandler implements IQueryHandler<
+  ListMineApprovalsQuery,
+  Page<ApprovalRequestView>
+> {
   constructor(
     @Inject(APPROVAL_REQUEST_REPOSITORY)
     private readonly requests: ApprovalRequestRepositoryPort,
   ) {}
 
-  execute(query: ListMineApprovalsQuery): Promise<Page<ApprovalRequestView>> {
-    return this.requests.list(
+  async execute(
+    query: ListMineApprovalsQuery,
+  ): Promise<Page<ApprovalRequestView>> {
+    const page = await this.requests.list(
       {
         kind: 'mine',
         actorId: query.actor.userId,
       },
       query.filter,
     );
+    return { ...page, items: page.items.map(toApprovalRequestView) };
   }
 }
 
 @QueryHandler(ListAllApprovalsQuery)
-export class ListAllApprovalsHandler
-  implements IQueryHandler<ListAllApprovalsQuery, Page<ApprovalRequestView>>
-{
+export class ListAllApprovalsHandler implements IQueryHandler<
+  ListAllApprovalsQuery,
+  Page<ApprovalRequestView>
+> {
   constructor(
     @Inject(APPROVAL_REQUEST_REPOSITORY)
     private readonly requests: ApprovalRequestRepositoryPort,
@@ -117,14 +126,16 @@ export class ListAllApprovalsHandler
         'Insufficient permissions to view all approval requests',
       );
     }
-    return this.requests.list({ kind: 'all' }, query.filter);
+    const page = await this.requests.list({ kind: 'all' }, query.filter);
+    return { ...page, items: page.items.map(toApprovalRequestView) };
   }
 }
 
 @QueryHandler(GetApprovalQuery)
-export class GetApprovalHandler
-  implements IQueryHandler<GetApprovalQuery, ApprovalRequestView>
-{
+export class GetApprovalHandler implements IQueryHandler<
+  GetApprovalQuery,
+  ApprovalRequestView
+> {
   constructor(
     @Inject(APPROVAL_REQUEST_REPOSITORY)
     private readonly requests: ApprovalRequestRepositoryPort,
@@ -143,9 +154,10 @@ export class GetApprovalHandler
 }
 
 @QueryHandler(GetApprovalStatusQuery)
-export class GetApprovalStatusHandler
-  implements IQueryHandler<GetApprovalStatusQuery, ApprovalRequestStatusView>
-{
+export class GetApprovalStatusHandler implements IQueryHandler<
+  GetApprovalStatusQuery,
+  ApprovalRequestStatusView
+> {
   constructor(
     @Inject(APPROVAL_REQUEST_REPOSITORY)
     private readonly requests: ApprovalRequestRepositoryPort,

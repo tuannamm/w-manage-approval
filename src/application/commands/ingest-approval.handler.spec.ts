@@ -1,8 +1,9 @@
+import {
+  ApprovalScopeApprovers,
+  type ApprovalRequest,
+} from '../../domain/models/approval-request.aggregate';
 import { NonRetryableError } from '@lib-infrastructure/rabbitmq';
-import type {
-  ApprovalRequestRecord,
-  ApprovalScopeApproversRecord,
-} from '../../domain/models/approval-request';
+import type {} from '../../domain/models/approval-request';
 import type {
   ApprovalApprovedPayload,
   ApprovalEventPublisherPort,
@@ -117,7 +118,9 @@ describe('IngestApprovalHandler', () => {
     for (const badRev of [0, -1, 1.5]) {
       await expect(
         handler.execute(
-          new IngestApprovalCommand(makeReassignInput({ scopeRevision: badRev })),
+          new IngestApprovalCommand(
+            makeReassignInput({ scopeRevision: badRev }),
+          ),
         ),
       ).rejects.toBeInstanceOf(NonRetryableError);
     }
@@ -125,8 +128,8 @@ describe('IngestApprovalHandler', () => {
 
   it('ignores request when a pending request already exists for the same subject', async () => {
     requests.findPendingBySubject.mockResolvedValue({
-      _id: 'existing-req',
-    } as ApprovalRequestRecord);
+      id: 'existing-req',
+    } as ApprovalRequest);
 
     await handler.execute(new IngestApprovalCommand(makeCreateInput()));
 
@@ -153,7 +156,7 @@ describe('IngestApprovalHandler', () => {
     );
     expect(requests.insert).toHaveBeenCalledWith(
       expect.objectContaining({
-        _id: 'req-1',
+        id: 'req-1',
         status: 'pending',
         approvers: ['u-pm'],
         approversRevision: 1,
@@ -189,7 +192,7 @@ describe('IngestApprovalHandler', () => {
     );
     expect(requests.insert).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        _id: 'req-1',
+        id: 'req-1',
         status: 'pending',
         approvers: [],
       }),
@@ -220,7 +223,7 @@ describe('IngestApprovalHandler', () => {
     );
     expect(requests.insert).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        _id: 'req-2',
+        id: 'req-2',
         status: 'approved',
         approvers: [],
         decision: { by: 'u-senior', at: fixedNow, auto: true },
@@ -264,11 +267,13 @@ describe('IngestApprovalHandler', () => {
   });
 
   it('uses higher revision approval_scope_approvers when reassign arrived before lower-revision request', async () => {
-    scopes.lockAndFindByProjectId.mockResolvedValue({
-      _id: 'proj-1',
-      approvers: ['u-pm-new'],
-      revision: 3,
-    } as ApprovalScopeApproversRecord);
+    scopes.lockAndFindByProjectId.mockResolvedValue(
+      ApprovalScopeApprovers.reconstitute({
+        id: 'proj-1',
+        approvers: ['u-pm-new'],
+        revision: 3,
+      }),
+    );
 
     await handler.execute(
       new IngestApprovalCommand(
@@ -404,11 +409,13 @@ describe('IngestApprovalHandler', () => {
   });
 
   it('applies reassign when revision is strictly greater than stored scope record and updates pending requests', async () => {
-    scopes.lockAndFindByProjectId.mockResolvedValue({
-      _id: 'proj-1',
-      approvers: ['u-old'],
-      revision: 1,
-    });
+    scopes.lockAndFindByProjectId.mockResolvedValue(
+      ApprovalScopeApprovers.reconstitute({
+        id: 'proj-1',
+        approvers: ['u-old'],
+        revision: 1,
+      }),
+    );
 
     await handler.execute(
       new IngestApprovalCommand(
@@ -419,8 +426,8 @@ describe('IngestApprovalHandler', () => {
       ),
     );
 
-    expect(scopes.upsert).toHaveBeenCalledWith({
-      _id: 'proj-1',
+    expect(scopes.upsert.mock.calls[0][0].snapshot()).toEqual({
+      id: 'proj-1',
       approvers: ['u-new'],
       revision: 2,
     });
@@ -434,11 +441,13 @@ describe('IngestApprovalHandler', () => {
   });
 
   it('ignores stale reassign with revision less than or equal to stored scope record', async () => {
-    scopes.lockAndFindByProjectId.mockResolvedValue({
-      _id: 'proj-1',
-      approvers: ['u-new'],
-      revision: 3,
-    });
+    scopes.lockAndFindByProjectId.mockResolvedValue(
+      ApprovalScopeApprovers.reconstitute({
+        id: 'proj-1',
+        approvers: ['u-new'],
+        revision: 3,
+      }),
+    );
 
     for (const staleRev of [2, 3]) {
       await handler.execute(

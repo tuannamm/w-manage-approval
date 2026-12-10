@@ -1,34 +1,9 @@
-import type { Connection, Model } from 'mongoose';
 import type { UnitOfWork } from '@lib-infrastructure/database';
 import type { ApprovalScopeRepositoryPort } from '../../../application/ports/approval.ports';
-import type { ApprovalScopeApproversRecord } from '../../../domain/models/approval-request';
-import { createApprovalScopeSchema } from './approval-request.schema';
-
-interface StoredScopeDocument {
-  _id: string;
-  approvers?: string[];
-  revision?: number;
-  lockSeq?: number;
-}
-
-function toScopeRecord(
-  doc: StoredScopeDocument | null,
-): ApprovalScopeApproversRecord | null {
-  if (
-    !doc ||
-    !Array.isArray(doc.approvers) ||
-    typeof doc.revision !== 'number' ||
-    !Number.isInteger(doc.revision) ||
-    doc.revision < 1
-  ) {
-    return null;
-  }
-  return {
-    _id: doc._id,
-    approvers: doc.approvers,
-    revision: doc.revision,
-  };
-}
+import type { ApprovalScopeApprovers } from '../../../domain/models/approval-request.aggregate';
+import { ApprovalScopeMapper } from './approval.mapper';
+import { ApprovalScopePersistenceRepository } from './approval-persistence.repository';
+import type { ApprovalScopePersistenceEntity } from './approval-request-persistence.entity';
 
 function isDuplicateKeyError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
@@ -45,43 +20,34 @@ function asTransientWriteConflict(error: unknown): Error {
   return conflict;
 }
 
-export class MongoApprovalScopeRepository
-  implements ApprovalScopeRepositoryPort
-{
-  private readonly model: Model<ApprovalScopeApproversRecord>;
-
+export class MongoApprovalScopeRepository implements ApprovalScopeRepositoryPort {
   constructor(
-    connection: Connection,
-    collectionName: string,
+    private readonly persistence: ApprovalScopePersistenceRepository,
     private readonly uow?: Pick<UnitOfWork, 'currentSession'>,
-  ) {
-    const modelName = `ApprovalScope_${collectionName}`;
-    this.model =
-      (connection.models[modelName] as
-        | Model<ApprovalScopeApproversRecord>
-        | undefined) ??
-      connection.model<ApprovalScopeApproversRecord>(
-        modelName,
-        createApprovalScopeSchema(collectionName),
-        collectionName,
-      );
+  ) {}
+
+  private get model() {
+    return this.persistence.getModel();
   }
 
   async findByProjectId(
     projectId: string,
-  ): Promise<ApprovalScopeApproversRecord | null> {
+  ): Promise<ApprovalScopeApprovers | null> {
     const doc = await this.model
       .findOne({ _id: projectId })
       .session(this.uow?.currentSession() ?? null)
       .lean()
       .exec();
-    return toScopeRecord(doc as unknown as StoredScopeDocument | null);
+    return ApprovalScopeMapper.toDomain(
+      doc as ApprovalScopePersistenceEntity | null,
+    );
   }
 
   async lockAndFindByProjectId(
     projectId: string,
-  ): Promise<ApprovalScopeApproversRecord | null> {
+  ): Promise<ApprovalScopeApprovers | null> {
     const session = this.uow?.currentSession();
+    // The write lock serializes scope revision resolution with request creation in the transaction.
     try {
       const doc = await this.model.collection.findOneAndUpdate(
         { _id: projectId as any },
@@ -92,7 +58,9 @@ export class MongoApprovalScopeRepository
           session,
         },
       );
-      return toScopeRecord(doc as unknown as StoredScopeDocument | null);
+      return ApprovalScopeMapper.toDomain(
+        doc as ApprovalScopePersistenceEntity | null,
+      );
     } catch (error) {
       if (session && isDuplicateKeyError(error)) {
         throw asTransientWriteConflict(error);
@@ -101,15 +69,17 @@ export class MongoApprovalScopeRepository
     }
   }
 
-  async upsert(record: ApprovalScopeApproversRecord): Promise<void> {
+  async upsert(record: ApprovalScopeApprovers): Promise<void> {
     const session = this.uow?.currentSession();
+    const stored = ApprovalScopeMapper.toPersistence(record);
+    // The caller holds the scope write lock; transaction retry preserves monotonic revisions.
     try {
       await this.model.collection.updateOne(
-        { _id: record._id as any },
+        { _id: stored._id as any },
         {
           $set: {
-            approvers: [...record.approvers],
-            revision: record.revision,
+            approvers: [...stored.approvers!],
+            revision: stored.revision,
           },
           $inc: { lockSeq: 1 },
         },

@@ -1,11 +1,12 @@
+import type {
+  ApprovalRequest,
+  ApprovalScopeApprovers,
+} from '../../domain/models/approval-request.aggregate';
 import type { EventActor } from '@lib-infrastructure/core';
 import type { Page } from '@lib-infrastructure/pagination';
 import type {
   ApprovalDecision,
-  ApprovalRequestRecord,
-  ApprovalRequestView,
   ApprovalScope,
-  ApprovalScopeApproversRecord,
   ApprovalStatus,
   ApprovalSubject,
 } from '../../domain/models/approval-request';
@@ -51,30 +52,28 @@ export interface ReassignPendingParams {
 }
 
 export interface ApprovalRequestRepositoryPort {
-  findById(id: string): Promise<ApprovalRequestRecord | null>;
+  findById(id: string): Promise<ApprovalRequest | null>;
   findPendingBySubject(
     subjectType: string,
     subjectId: string,
-  ): Promise<ApprovalRequestRecord | null>;
-  insert(record: ApprovalRequestRecord): Promise<void>;
+  ): Promise<ApprovalRequest | null>;
+  insert(record: ApprovalRequest): Promise<void>;
   decideIfPending(
     params: DecideIfPendingParams,
-  ): Promise<ApprovalRequestRecord | null>;
+  ): Promise<ApprovalRequest | null>;
   reassignPendingByScope(params: ReassignPendingParams): Promise<number>;
   list(
     scope: ApprovalListScope,
     filter: ApprovalListFilter,
-  ): Promise<Page<ApprovalRequestView>>;
+  ): Promise<Page<ApprovalRequest>>;
 }
 
 export interface ApprovalScopeRepositoryPort {
-  findByProjectId(
-    projectId: string,
-  ): Promise<ApprovalScopeApproversRecord | null>;
+  findByProjectId(projectId: string): Promise<ApprovalScopeApprovers | null>;
   lockAndFindByProjectId(
     projectId: string,
-  ): Promise<ApprovalScopeApproversRecord | null>;
-  upsert(record: ApprovalScopeApproversRecord): Promise<void>;
+  ): Promise<ApprovalScopeApprovers | null>;
+  upsert(record: ApprovalScopeApprovers): Promise<void>;
 }
 
 export interface AuthorizationCheckerPort {

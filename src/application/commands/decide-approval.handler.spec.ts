@@ -1,9 +1,9 @@
-import type { UnitOfWork } from '@lib-infrastructure/database';
+import { ApprovalRequest } from '../../domain/models/approval-request.aggregate';
 import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
 import {
   APPROVAL_DECIDE_PERMISSION,
   APPROVAL_READ_ALL_PERMISSION,
-  type ApprovalRequestRecord,
+  type ApprovalRequestState,
 } from '../../domain/models/approval-request';
 import { ApplicationError } from '../errors/application-error';
 import type {
@@ -25,11 +25,11 @@ const actor = (userId: string, ...permissions: string[]): GatewayActor => ({
 });
 
 function makePending(
-  overrides: Partial<ApprovalRequestRecord> = {},
-): ApprovalRequestRecord {
+  overrides: Partial<ApprovalRequestState> = {},
+): ApprovalRequest {
   const ts = new Date('2026-12-08T09:00:00.000Z');
-  return {
-    _id: '11111111-1111-4111-8111-111111111111',
+  return ApprovalRequest.reconstitute({
+    id: '11111111-1111-4111-8111-111111111111',
     subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
     scope: { projectId: 'proj-1', label: 'Core' },
     requestedBy: { type: 'user', id: 'u-requester' },
@@ -42,7 +42,7 @@ function makePending(
     updatedAt: ts,
     version: 1,
     ...overrides,
-  };
+  });
 }
 
 describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
@@ -71,14 +71,14 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
     };
     precheck = { check: jest.fn().mockResolvedValue({ kind: 'skipped' }) };
     approveHandler = new ApproveApprovalHandler(
-      uow as unknown as UnitOfWork,
+      uow,
       requests,
       events,
       { now: () => now },
       precheck,
     );
     rejectHandler = new RejectApprovalHandler(
-      uow as unknown as UnitOfWork,
+      uow,
       requests,
       events,
       { now: () => now },
@@ -89,16 +89,18 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
   it('approves pending request as listed approver and emits approved event in transaction', async () => {
     const pending = makePending();
     requests.findById.mockResolvedValue(pending);
-    requests.decideIfPending.mockResolvedValue({
-      ...pending,
-      status: 'approved',
-      decision: { by: 'u-pm', at: now, note: 'Looks good', auto: false },
-      updatedAt: now,
-      version: 2,
-    });
+    requests.decideIfPending.mockResolvedValue(
+      ApprovalRequest.reconstitute({
+        ...pending.snapshot(),
+        status: 'approved',
+        decision: { by: 'u-pm', at: now, note: 'Looks good', auto: false },
+        updatedAt: now,
+        version: 2,
+      }),
+    );
 
     const view = await approveHandler.execute(
-      new ApproveApprovalCommand(actor('u-pm'), pending._id, '  Looks good  '),
+      new ApproveApprovalCommand(actor('u-pm'), pending.id, '  Looks good  '),
     );
 
     expect(uow.run).toHaveBeenCalledTimes(1);
@@ -110,7 +112,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       auto: false,
     });
     expect(events.publishApproved).toHaveBeenCalledWith({
-      requestId: pending._id,
+      requestId: pending.id,
       subject: pending.subject,
       scope: pending.scope,
       requestedBy: pending.requestedBy,
@@ -123,18 +125,20 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
   it('approves with approvals:decide permission even when not in approvers list', async () => {
     const pending = makePending();
     requests.findById.mockResolvedValue(pending);
-    requests.decideIfPending.mockResolvedValue({
-      ...pending,
-      status: 'approved',
-      decision: { by: 'u-sm', at: now, auto: false },
-      updatedAt: now,
-      version: 2,
-    });
+    requests.decideIfPending.mockResolvedValue(
+      ApprovalRequest.reconstitute({
+        ...pending.snapshot(),
+        status: 'approved',
+        decision: { by: 'u-sm', at: now, auto: false },
+        updatedAt: now,
+        version: 2,
+      }),
+    );
 
     const view = await approveHandler.execute(
       new ApproveApprovalCommand(
         actor('u-sm', APPROVAL_DECIDE_PERMISSION),
-        pending._id,
+        pending.id,
       ),
     );
     expect(view.status).toBe('approved');
@@ -146,21 +150,23 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
   it('rejects pending request with trimmed non-empty note and emits rejected event', async () => {
     const pending = makePending();
     requests.findById.mockResolvedValue(pending);
-    requests.decideIfPending.mockResolvedValue({
-      ...pending,
-      status: 'rejected',
-      decision: { by: 'u-pm', at: now, note: 'Fix hours', auto: false },
-      updatedAt: now,
-      version: 2,
-    });
+    requests.decideIfPending.mockResolvedValue(
+      ApprovalRequest.reconstitute({
+        ...pending.snapshot(),
+        status: 'rejected',
+        decision: { by: 'u-pm', at: now, note: 'Fix hours', auto: false },
+        updatedAt: now,
+        version: 2,
+      }),
+    );
 
     const view = await rejectHandler.execute(
-      new RejectApprovalCommand(actor('u-pm'), pending._id, '  Fix hours  '),
+      new RejectApprovalCommand(actor('u-pm'), pending.id, '  Fix hours  '),
     );
 
     expect(view.status).toBe('rejected');
     expect(events.publishRejected).toHaveBeenCalledWith({
-      requestId: pending._id,
+      requestId: pending.id,
       subject: pending.subject,
       scope: pending.scope,
       requestedBy: pending.requestedBy,
@@ -174,7 +180,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
   it('rejects blank note on reject with VALIDATION_ERROR before opening transaction', async () => {
     await expect(
       rejectHandler.execute(
-        new RejectApprovalCommand(actor('u-pm'), makePending()._id, '   '),
+        new RejectApprovalCommand(actor('u-pm'), makePending().id, '   '),
       ),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
     expect(uow.run).not.toHaveBeenCalled();
@@ -188,31 +194,33 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       approveHandler.execute(
         new ApproveApprovalCommand(
           actor('u-admin', APPROVAL_READ_ALL_PERMISSION),
-          pending._id,
+          pending.id,
         ),
       ),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
     await expect(
       rejectHandler.execute(
-        new RejectApprovalCommand(actor('u-requester'), pending._id, 'No'),
+        new RejectApprovalCommand(actor('u-requester'), pending.id, 'No'),
       ),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 
   it('returns APPROVAL_NOT_FOUND for invisible outsider or missing id', async () => {
     const pending = makePending();
-    requests.findById.mockResolvedValueOnce(pending).mockResolvedValueOnce(null);
+    requests.findById
+      .mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce(null);
 
     await expect(
       approveHandler.execute(
-        new ApproveApprovalCommand(actor('u-outsider'), pending._id),
+        new ApproveApprovalCommand(actor('u-outsider'), pending.id),
       ),
     ).rejects.toMatchObject({ code: 'APPROVAL_NOT_FOUND' });
 
     await expect(
       approveHandler.execute(
-        new ApproveApprovalCommand(actor('u-pm'), pending._id),
+        new ApproveApprovalCommand(actor('u-pm'), pending.id),
       ),
     ).rejects.toMatchObject({ code: 'APPROVAL_NOT_FOUND' });
   });
@@ -223,7 +231,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
 
     await expect(
       approveHandler.execute(
-        new ApproveApprovalCommand(actor('u-pm'), decided._id),
+        new ApproveApprovalCommand(actor('u-pm'), decided.id),
       ),
     ).rejects.toMatchObject({ code: 'ALREADY_DECIDED' });
 
@@ -233,19 +241,20 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
 
     await expect(
       approveHandler.execute(
-        new ApproveApprovalCommand(actor('u-pm'), pending._id),
+        new ApproveApprovalCommand(actor('u-pm'), pending.id),
       ),
     ).rejects.toMatchObject({ code: 'ALREADY_DECIDED' });
     expect(events.publishApproved).not.toHaveBeenCalled();
   });
   describe('pre-approval check', () => {
-    const approvedRecord = (pending: ApprovalRequestRecord) => ({
-      ...pending,
-      status: 'approved' as const,
-      decision: { by: 'u-pm', at: now, auto: false },
-      updatedAt: now,
-      version: 2,
-    });
+    const approvedRecord = (pending: ApprovalRequest) =>
+      ApprovalRequest.reconstitute({
+        ...pending.snapshot(),
+        status: 'approved' as const,
+        decision: { by: 'u-pm', at: now, auto: false },
+        updatedAt: now,
+        version: 2,
+      });
 
     it('runs the check after permission check with decider and subject, then commits', async () => {
       const pending = makePending();
@@ -254,11 +263,11 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       requests.decideIfPending.mockResolvedValue(approvedRecord(pending));
 
       await approveHandler.execute(
-        new ApproveApprovalCommand(actor('u-pm'), pending._id),
+        new ApproveApprovalCommand(actor('u-pm'), pending.id),
       );
 
       expect(precheck.check).toHaveBeenCalledWith({
-        requestId: pending._id,
+        requestId: pending.id,
         subject: { type: 'timesheet', id: 'ts-1' },
         deciderId: 'u-pm',
       });
@@ -277,7 +286,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
 
       await expect(
         approveHandler.execute(
-          new ApproveApprovalCommand(actor('u-pm'), pending._id),
+          new ApproveApprovalCommand(actor('u-pm'), pending.id),
         ),
       ).rejects.toMatchObject({
         code: 'APPROVAL_PRECHECK_REJECTED',
@@ -296,7 +305,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
 
       await expect(
         approveHandler.execute(
-          new ApproveApprovalCommand(actor('u-pm'), pending._id),
+          new ApproveApprovalCommand(actor('u-pm'), pending.id),
         ),
       ).rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
       expect(requests.decideIfPending).not.toHaveBeenCalled();
@@ -307,15 +316,13 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       requests.findById.mockResolvedValue(pending);
       await expect(
         approveHandler.execute(
-          new ApproveApprovalCommand(actor('u-other'), pending._id),
+          new ApproveApprovalCommand(actor('u-other'), pending.id),
         ),
       ).rejects.toBeDefined();
-      requests.findById.mockResolvedValue(
-        makePending({ status: 'approved' }),
-      );
+      requests.findById.mockResolvedValue(makePending({ status: 'approved' }));
       await expect(
         approveHandler.execute(
-          new ApproveApprovalCommand(actor('u-pm'), pending._id),
+          new ApproveApprovalCommand(actor('u-pm'), pending.id),
         ),
       ).rejects.toMatchObject({ code: 'ALREADY_DECIDED' });
       expect(precheck.check).not.toHaveBeenCalled();
@@ -324,14 +331,16 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
     it('never calls the check on reject', async () => {
       const pending = makePending();
       requests.findById.mockResolvedValue(pending);
-      requests.decideIfPending.mockResolvedValue({
-        ...approvedRecord(pending),
-        status: 'rejected',
-        decision: { by: 'u-pm', at: now, note: 'No', auto: false },
-      });
+      requests.decideIfPending.mockResolvedValue(
+        ApprovalRequest.reconstitute({
+          ...approvedRecord(pending).snapshot(),
+          status: 'rejected',
+          decision: { by: 'u-pm', at: now, note: 'No', auto: false },
+        }),
+      );
 
       await rejectHandler.execute(
-        new RejectApprovalCommand(actor('u-pm'), pending._id, 'No'),
+        new RejectApprovalCommand(actor('u-pm'), pending.id, 'No'),
       );
       expect(precheck.check).not.toHaveBeenCalled();
     });
@@ -344,7 +353,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
 
       await expect(
         approveHandler.execute(
-          new ApproveApprovalCommand(actor('u-pm'), pending._id),
+          new ApproveApprovalCommand(actor('u-pm'), pending.id),
         ),
       ).rejects.toMatchObject({ code: 'ALREADY_DECIDED' });
       expect(events.publishApproved).not.toHaveBeenCalled();

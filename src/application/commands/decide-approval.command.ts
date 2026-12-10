@@ -1,24 +1,22 @@
 import { Inject } from '@nestjs/common';
 import { CommandHandler, type ICommandHandler } from '@nestjs/cqrs';
-import { UnitOfWork } from '@lib-infrastructure/database';
 import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
 import {
   APPROVAL_CLOCK,
   APPROVAL_EVENT_PUBLISHER,
   APPROVAL_PRECHECK,
   APPROVAL_REQUEST_REPOSITORY,
+  APPROVAL_TRANSACTION_RUNNER,
 } from '../../bootstrap/tokens';
-import type {
-  ApprovalDecision,
-  ApprovalRequestView,
-} from '../../domain/models/approval-request';
+import type { ApprovalRequestView } from '../../domain/models/approval-request';
 import {
-  canDecideApproval,
-  canViewApproval,
   normalizeDecisionNote,
   toApprovalRequestView,
 } from '../../domain/policies/approval.policy';
-import { ApplicationError } from '../errors/application-error';
+import {
+  ApplicationError,
+  fromApprovalDomain,
+} from '../errors/application-error';
 import type {
   ApprovalClockPort,
   ApprovalEventPublisherPort,
@@ -70,32 +68,14 @@ async function decideApproval(params: {
       );
     }
 
-    if (!canDecideApproval(params.actor, existing)) {
-      if (!canViewApproval(params.actor, existing)) {
-        throw new ApplicationError(
-          'APPROVAL_NOT_FOUND',
-          'Approval request not found',
-        );
-      }
-      throw new ApplicationError(
-        'FORBIDDEN',
-        'You are not allowed to decide this approval request',
-      );
-    }
-
-    if (existing.status !== 'pending') {
-      throw new ApplicationError(
-        'ALREADY_DECIDED',
-        'Approval request has already been decided',
-      );
-    }
+    fromApprovalDomain(() => existing.assertCanDecide(params.actor));
 
     // Approve only: configurable pre-approval check, after the permission
     // check and before anything is committed. The callee is idempotent per
     // requestId, so a losing concurrent decider's call is a no-op for it.
     if (params.decision === 'approved') {
       const outcome = await params.precheck.check({
-        requestId: existing._id,
+        requestId: existing.id,
         subject: { type: existing.subject.type, id: existing.subject.id },
         deciderId: params.actor.userId,
       });
@@ -114,18 +94,16 @@ async function decideApproval(params: {
     }
 
     const now = params.clock.now();
-    const decisionObj: ApprovalDecision = {
-      by: params.actor.userId,
-      at: now,
-      ...(noteCheck.note !== undefined ? { note: noteCheck.note } : {}),
-      auto: false,
-    };
+    const expectedVersion = existing.version;
+    fromApprovalDomain(() =>
+      existing.decide(params.actor, params.decision, noteCheck.note, now),
+    );
 
     const updated = await params.requests.decideIfPending({
-      id: existing._id,
-      expectedVersion: existing.version,
+      id: existing.id,
+      expectedVersion,
       status: params.decision,
-      decision: decisionObj,
+      decision: existing.decision!,
       updatedAt: now,
     });
 
@@ -138,7 +116,7 @@ async function decideApproval(params: {
 
     if (params.decision === 'approved') {
       params.events.publishApproved({
-        requestId: updated._id,
+        requestId: updated.id,
         subject: updated.subject,
         ...(updated.scope !== undefined ? { scope: updated.scope } : {}),
         requestedBy: updated.requestedBy,
@@ -148,7 +126,7 @@ async function decideApproval(params: {
       });
     } else {
       params.events.publishRejected({
-        requestId: updated._id,
+        requestId: updated.id,
         subject: updated.subject,
         ...(updated.scope !== undefined ? { scope: updated.scope } : {}),
         requestedBy: updated.requestedBy,
@@ -163,11 +141,13 @@ async function decideApproval(params: {
 }
 
 @CommandHandler(ApproveApprovalCommand)
-export class ApproveApprovalHandler
-  implements ICommandHandler<ApproveApprovalCommand, ApprovalRequestView>
-{
+export class ApproveApprovalHandler implements ICommandHandler<
+  ApproveApprovalCommand,
+  ApprovalRequestView
+> {
   constructor(
-    private readonly uow: UnitOfWork,
+    @Inject(APPROVAL_TRANSACTION_RUNNER)
+    private readonly uow: TransactionRunnerPort,
     @Inject(APPROVAL_REQUEST_REPOSITORY)
     private readonly requests: ApprovalRequestRepositoryPort,
     @Inject(APPROVAL_EVENT_PUBLISHER)
@@ -194,11 +174,13 @@ export class ApproveApprovalHandler
 }
 
 @CommandHandler(RejectApprovalCommand)
-export class RejectApprovalHandler
-  implements ICommandHandler<RejectApprovalCommand, ApprovalRequestView>
-{
+export class RejectApprovalHandler implements ICommandHandler<
+  RejectApprovalCommand,
+  ApprovalRequestView
+> {
   constructor(
-    private readonly uow: UnitOfWork,
+    @Inject(APPROVAL_TRANSACTION_RUNNER)
+    private readonly uow: TransactionRunnerPort,
     @Inject(APPROVAL_REQUEST_REPOSITORY)
     private readonly requests: ApprovalRequestRepositoryPort,
     @Inject(APPROVAL_EVENT_PUBLISHER)

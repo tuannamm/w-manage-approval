@@ -1,3 +1,5 @@
+import { ApprovalDomainError } from '../../domain/models/approval-request.aggregate';
+
 export type ApplicationErrorCode =
   | 'VALIDATION_ERROR'
   | 'FORBIDDEN'
@@ -14,5 +16,20 @@ export class ApplicationError extends Error {
   ) {
     super(message);
     this.name = 'ApplicationError';
+  }
+}
+
+/** Preserve the application's public error boundary while aggregates own decision rules. */
+export function fromApprovalDomain<T>(action: () => T): T {
+  try {
+    return action();
+  } catch (error) {
+    if (
+      error instanceof ApprovalDomainError &&
+      error.code !== 'INVALID_SCOPE_REVISION'
+    ) {
+      throw new ApplicationError(error.code, error.message, error.details);
+    }
+    throw error;
   }
 }

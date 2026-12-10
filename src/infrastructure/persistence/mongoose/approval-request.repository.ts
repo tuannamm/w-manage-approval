@@ -1,4 +1,3 @@
-import type { Connection, Model } from 'mongoose';
 import { paginate, type UnitOfWork } from '@lib-infrastructure/database';
 import { PaginationError, type Page } from '@lib-infrastructure/pagination';
 import type {
@@ -9,90 +8,38 @@ import type {
   ReassignPendingParams,
 } from '../../../application/ports/approval.ports';
 import { approvalListSpec } from '../../../bootstrap/list-specs';
-import type {
-  ApprovalRequestRecord,
-  ApprovalRequestView,
-} from '../../../domain/models/approval-request';
-import { toApprovalRequestView } from '../../../domain/policies/approval.policy';
-import { createApprovalRequestSchema } from './approval-request.schema';
+import type { ApprovalRequest } from '../../../domain/models/approval-request.aggregate';
+import { ApprovalRequestMapper } from './approval.mapper';
+import { ApprovalRequestPersistenceRepository } from './approval-persistence.repository';
+import type { ApprovalRequestPersistenceEntity } from './approval-request-persistence.entity';
 
-export class MongoApprovalRequestRepository
-  implements ApprovalRequestRepositoryPort
-{
-  private readonly model: Model<ApprovalRequestRecord>;
-
+export class MongoApprovalRequestRepository implements ApprovalRequestRepositoryPort {
   constructor(
-    connection: Connection,
-    collectionName: string,
+    private readonly persistence: ApprovalRequestPersistenceRepository,
     private readonly uow?: Pick<UnitOfWork, 'currentSession'>,
-  ) {
-    const modelName = `ApprovalRequest_${collectionName}`;
-    this.model =
-      (connection.models[modelName] as
-        | Model<ApprovalRequestRecord>
-        | undefined) ??
-      connection.model<ApprovalRequestRecord>(
-        modelName,
-        createApprovalRequestSchema(collectionName),
-        collectionName,
-      );
+  ) {}
+
+  private get model() {
+    return this.persistence.getModel();
   }
 
-  getModel(): Model<ApprovalRequestRecord> {
+  getModel() {
     return this.model;
   }
 
-  async ensureIndexes(): Promise<void> {
-    const collection = this.model.collection;
-    await Promise.all([
-      collection.createIndex(
-        { createdAt: -1, _id: -1 },
-        { name: 'approval_created_at_desc' },
-      ),
-      collection.createIndex(
-        { status: 1, createdAt: -1, _id: -1 },
-        { name: 'approval_status_created_at_desc' },
-      ),
-      collection.createIndex(
-        { approvers: 1, status: 1, createdAt: -1, _id: -1 },
-        { name: 'approval_approvers_status_created_at_desc' },
-      ),
-      collection.createIndex(
-        { 'requestedBy.id': 1, createdAt: -1, _id: -1 },
-        { name: 'approval_requested_by_created_at_desc' },
-      ),
-      collection.createIndex(
-        { 'scope.projectId': 1, status: 1, createdAt: -1, _id: -1 },
-        { name: 'approval_scope_project_status_created_at_desc' },
-      ),
-      collection.createIndex(
-        { 'subject.type': 1, 'subject.id': 1, status: 1 },
-        { name: 'approval_subject_status' },
-      ),
-      collection.createIndex(
-        { 'subject.type': 1, 'subject.id': 1 },
-        {
-          name: 'approval_subject_pending_unique',
-          unique: true,
-          partialFilterExpression: { status: 'pending' },
-        },
-      ),
-    ]);
-  }
-
-  async findById(id: string): Promise<ApprovalRequestRecord | null> {
+  async findById(id: string): Promise<ApprovalRequest | null> {
     const doc = await this.model
       .findOne({ _id: id })
       .session(this.uow?.currentSession() ?? null)
       .lean()
       .exec();
-    return (doc as ApprovalRequestRecord | null) ?? null;
+    return doc ? ApprovalRequestMapper.toDomain(doc) : null;
   }
 
   async findPendingBySubject(
     subjectType: string,
     subjectId: string,
-  ): Promise<ApprovalRequestRecord | null> {
+  ): Promise<ApprovalRequest | null> {
     const doc = await this.model
       .findOne({
         'subject.type': subjectType,
@@ -102,18 +49,23 @@ export class MongoApprovalRequestRepository
       .session(this.uow?.currentSession() ?? null)
       .lean()
       .exec();
-    return (doc as ApprovalRequestRecord | null) ?? null;
+    return doc ? ApprovalRequestMapper.toDomain(doc) : null;
   }
 
-  async insert(record: ApprovalRequestRecord): Promise<void> {
-    await this.model.collection.insertOne(record as any, {
-      session: this.uow?.currentSession(),
-    });
+  async insert(record: ApprovalRequest): Promise<void> {
+    // The partial unique index enforces one pending request per subject across concurrent ingests.
+    await this.model.collection.insertOne(
+      ApprovalRequestMapper.toPersistence(record) as any,
+      {
+        session: this.uow?.currentSession(),
+      },
+    );
   }
 
   async decideIfPending(
     params: DecideIfPendingParams,
-  ): Promise<ApprovalRequestRecord | null> {
+  ): Promise<ApprovalRequest | null> {
+    // The pending/version compare-and-set enforces single decision under concurrent writers.
     const updated = await this.model
       .findOneAndUpdate(
         {
@@ -136,12 +88,11 @@ export class MongoApprovalRequestRepository
       )
       .lean()
       .exec();
-    return (updated as ApprovalRequestRecord | null) ?? null;
+    return updated ? ApprovalRequestMapper.toDomain(updated) : null;
   }
 
-  async reassignPendingByScope(
-    params: ReassignPendingParams,
-  ): Promise<number> {
+  async reassignPendingByScope(params: ReassignPendingParams): Promise<number> {
+    // This atomic guard enforces pending-only, strictly newer revisions and increments version once.
     const result = await this.model.collection.updateMany(
       {
         'scope.projectId': params.projectId,
@@ -166,7 +117,7 @@ export class MongoApprovalRequestRepository
   async list(
     scope: ApprovalListScope,
     filter: ApprovalListFilter,
-  ): Promise<Page<ApprovalRequestView>> {
+  ): Promise<Page<ApprovalRequest>> {
     if (filter.order !== undefined && filter.order !== 'desc') {
       throw new PaginationError(
         'INVALID_SORT',
@@ -204,19 +155,22 @@ export class MongoApprovalRequestRepository
       mongoFilter['scope.projectId'] = filter.projectId;
     }
 
-    return paginate<ApprovalRequestView, ApprovalRequestRecord>(this.model, {
-      spec: approvalListSpec,
-      request: {
-        sort: filter.sort,
-        order: filter.order,
-        limit: filter.limit,
-        cursor: filter.cursor,
-        anchor: filter.anchor,
+    return paginate<ApprovalRequest, ApprovalRequestPersistenceEntity>(
+      this.model,
+      {
+        spec: approvalListSpec,
+        request: {
+          sort: filter.sort,
+          order: filter.order,
+          limit: filter.limit,
+          cursor: filter.cursor,
+          anchor: filter.anchor,
+        },
+        baseScope,
+        filter: mongoFilter,
+        routeScope,
+        map: ApprovalRequestMapper.toDomain,
       },
-      baseScope,
-      filter: mongoFilter,
-      routeScope,
-      map: toApprovalRequestView,
-    });
+    );
   }
 }

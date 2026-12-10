@@ -29,10 +29,7 @@ import {
   ListInboxApprovalsHandler,
   ListMineApprovalsHandler,
 } from './application/queries/approval.queries';
-import {
-  resolveApprovalConfig,
-  type ApprovalConfig,
-} from './bootstrap/config';
+import { resolveApprovalConfig, type ApprovalConfig } from './bootstrap/config';
 import {
   APPROVAL_CLOCK,
   APPROVAL_CONFIG,
@@ -41,6 +38,7 @@ import {
   APPROVAL_PRECHECK,
   APPROVAL_REQUEST_REPOSITORY,
   APPROVAL_SCOPE_REPOSITORY,
+  APPROVAL_TRANSACTION_RUNNER,
   AUTHORIZATION_CHECKER,
 } from './bootstrap/tokens';
 import {
@@ -50,6 +48,10 @@ import {
   OutboxApprovalEventPublisher,
 } from './infrastructure/events/approval-decision.events';
 import { MongoApprovalRequestRepository } from './infrastructure/persistence/mongoose/approval-request.repository';
+import {
+  ApprovalRequestPersistenceRepository,
+  ApprovalScopePersistenceRepository,
+} from './infrastructure/persistence/mongoose/approval-persistence.repository';
 import { MongoApprovalScopeRepository } from './infrastructure/persistence/mongoose/approval-scope.repository';
 import { ServiceApprovalPrecheck } from './infrastructure/rpc/approval-precheck.client';
 import { ServiceAuthorizationChecker } from './infrastructure/rpc/authorization.client';
@@ -88,6 +90,16 @@ export class AppModule {
         CqrsModule.forRoot(),
         configModule,
         DatabaseModule,
+        DatabaseModule.forFeature([
+          {
+            repository: ApprovalRequestPersistenceRepository,
+            collection: cfg.approvalCollection,
+          },
+          {
+            repository: ApprovalScopePersistenceRepository,
+            collection: cfg.approvalScopeCollection,
+          },
+        ]),
         rabbitMQ,
         EventPublishModule.forRoot({
           exchange: cfg.rabbitmqExchange,
@@ -120,40 +132,26 @@ export class AppModule {
         }),
       ],
       providers: [
+        { provide: APPROVAL_TRANSACTION_RUNNER, useExisting: UnitOfWork },
         {
           provide: APPROVAL_CONFIG,
           useFactory: () => resolveApprovalConfig(env),
         },
         {
           provide: APPROVAL_REQUEST_REPOSITORY,
-          inject: [getDatabaseConnectionToken(), APPROVAL_CONFIG, UnitOfWork],
-          useFactory: async (
-            connection: DatabaseConnection,
-            config: ApprovalConfig,
+          inject: [ApprovalRequestPersistenceRepository, UnitOfWork],
+          useFactory: (
+            persistence: ApprovalRequestPersistenceRepository,
             uow: UnitOfWork,
-          ) => {
-            const repository = new MongoApprovalRequestRepository(
-              connection,
-              config.approvalCollection,
-              uow,
-            );
-            await repository.ensureIndexes();
-            return repository;
-          },
+          ) => new MongoApprovalRequestRepository(persistence, uow),
         },
         {
           provide: APPROVAL_SCOPE_REPOSITORY,
-          inject: [getDatabaseConnectionToken(), APPROVAL_CONFIG, UnitOfWork],
+          inject: [ApprovalScopePersistenceRepository, UnitOfWork],
           useFactory: (
-            connection: DatabaseConnection,
-            config: ApprovalConfig,
+            persistence: ApprovalScopePersistenceRepository,
             uow: UnitOfWork,
-          ) =>
-            new MongoApprovalScopeRepository(
-              connection,
-              config.approvalScopeCollection,
-              uow,
-            ),
+          ) => new MongoApprovalScopeRepository(persistence, uow),
         },
         {
           provide: AUTHORIZATION_CHECKER,

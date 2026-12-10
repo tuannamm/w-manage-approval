@@ -1,11 +1,11 @@
-import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
+import type { ApprovalActor } from '../models/approval-request';
 import {
   APPROVAL_DECIDE_PERMISSION,
   APPROVAL_READ_ALL_PERMISSION,
   MAX_DECISION_NOTE_LENGTH,
 } from '../models/approval-request';
 import {
-  buildApprovalRequestRecord,
+  buildApprovalRequestState,
   canActorSelfApprove,
   canDecideApproval,
   canReadAllApprovals,
@@ -16,9 +16,8 @@ import {
   toApprovalRequestView,
 } from './approval.policy';
 
-const mkActor = (userId: string, ...permissions: string[]): GatewayActor => ({
+const mkActor = (userId: string, ...permissions: string[]): ApprovalActor => ({
   userId,
-  issuer: 'http://localhost:8081/realms/pm',
   permissions: new Set(permissions),
 });
 
@@ -34,7 +33,7 @@ describe('approval domain policies', () => {
     it('uses request approvers when scope record revision is older or equal', () => {
       expect(
         resolveEffectiveApprovers(['pm-2'], 2, {
-          _id: 'proj-1',
+          id: 'proj-1',
           approvers: ['pm-1'],
           revision: 1,
         }),
@@ -42,7 +41,7 @@ describe('approval domain policies', () => {
 
       expect(
         resolveEffectiveApprovers(['pm-2'], 2, {
-          _id: 'proj-1',
+          id: 'proj-1',
           approvers: ['pm-1'],
           revision: 2,
         }),
@@ -52,7 +51,7 @@ describe('approval domain policies', () => {
     it('uses higher scope record approvers and revision when reassign arrived before older-revision request', () => {
       expect(
         resolveEffectiveApprovers(['pm-old'], 1, {
-          _id: 'proj-1',
+          id: 'proj-1',
           approvers: ['pm-new'],
           revision: 3,
         }),
@@ -67,7 +66,7 @@ describe('approval domain policies', () => {
 
     it('returns true only when incoming revision is strictly greater', () => {
       const existing = {
-        _id: 'proj-1',
+        id: 'proj-1',
         approvers: ['pm-1'],
         revision: 5,
       };
@@ -80,7 +79,11 @@ describe('approval domain policies', () => {
   describe('canActorSelfApprove', () => {
     it('never auto-approves system actors even if listed or granted permission', () => {
       expect(
-        canActorSelfApprove({ type: 'system', id: 'w-resource' }, ['w-resource'], true),
+        canActorSelfApprove(
+          { type: 'system', id: 'w-resource' },
+          ['w-resource'],
+          true,
+        ),
       ).toBe(false);
     });
 
@@ -103,11 +106,11 @@ describe('approval domain policies', () => {
     });
   });
 
-  describe('buildApprovalRequestRecord', () => {
+  describe('buildApprovalRequestState', () => {
     const now = new Date('2026-12-08T10:10:00.000Z');
 
     it('builds a pending request when autoApprove is false', () => {
-      const rec = buildApprovalRequestRecord({
+      const rec = buildApprovalRequestState({
         id: 'req-1',
         subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
         scope: { projectId: 'proj-1', label: 'Alpha' },
@@ -126,7 +129,7 @@ describe('approval domain policies', () => {
     });
 
     it('builds an auto-approved request for user actor', () => {
-      const rec = buildApprovalRequestRecord({
+      const rec = buildApprovalRequestState({
         id: 'req-2',
         subject: { type: 'timesheet', id: 'ts-2', label: 'Week 49' },
         requestedBy: { type: 'user', id: 'u-pm' },
@@ -143,7 +146,7 @@ describe('approval domain policies', () => {
     });
 
     it('forces pending status if requestedBy is system even if autoApprove=true is passed', () => {
-      const rec = buildApprovalRequestRecord({
+      const rec = buildApprovalRequestState({
         id: 'req-3',
         subject: { type: 'timesheet', id: 'ts-3', label: 'Week 49' },
         requestedBy: { type: 'system', id: 'w-cron' },
@@ -190,7 +193,10 @@ describe('approval domain policies', () => {
         canDecideApproval(mkActor('u-sm', APPROVAL_DECIDE_PERMISSION), req),
       ).toBe(true);
       expect(
-        canDecideApproval(mkActor('u-admin', APPROVAL_READ_ALL_PERMISSION), req),
+        canDecideApproval(
+          mkActor('u-admin', APPROVAL_READ_ALL_PERMISSION),
+          req,
+        ),
       ).toBe(false);
       expect(canDecideApproval(mkActor('u-requester'), req)).toBe(false);
     });
@@ -199,9 +205,9 @@ describe('approval domain policies', () => {
       expect(
         canReadAllApprovals(mkActor('u-admin', APPROVAL_READ_ALL_PERMISSION)),
       ).toBe(true);
-      expect(canReadAllApprovals(mkActor('u-sm', APPROVAL_DECIDE_PERMISSION))).toBe(
-        false,
-      );
+      expect(
+        canReadAllApprovals(mkActor('u-sm', APPROVAL_DECIDE_PERMISSION)),
+      ).toBe(false);
     });
   });
 
@@ -245,9 +251,9 @@ describe('approval domain policies', () => {
   });
 
   describe('toApprovalRequestView', () => {
-    it('serializes _id to id and dates to ISO strings', () => {
+    it('serializes id to id and dates to ISO strings', () => {
       const now = new Date('2026-12-08T10:10:00.000Z');
-      const rec = buildApprovalRequestRecord({
+      const rec = buildApprovalRequestState({
         id: 'req-view',
         subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
         scope: { projectId: 'proj-1', label: 'Alpha' },

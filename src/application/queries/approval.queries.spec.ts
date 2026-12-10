@@ -1,8 +1,9 @@
+import { ApprovalRequest } from '../../domain/models/approval-request.aggregate';
 import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
 import {
   APPROVAL_DECIDE_PERMISSION,
   APPROVAL_READ_ALL_PERMISSION,
-  type ApprovalRequestRecord,
+  type ApprovalRequestState,
 } from '../../domain/models/approval-request';
 import type { ApprovalRequestRepositoryPort } from '../ports/approval.ports';
 import {
@@ -61,10 +62,9 @@ describe('approval query handlers', () => {
     );
 
     await handler.execute(
-      new ListInboxApprovalsQuery(
-        actor('u-sm', APPROVAL_DECIDE_PERMISSION),
-        { projectId: 'proj-1' },
-      ),
+      new ListInboxApprovalsQuery(actor('u-sm', APPROVAL_DECIDE_PERMISSION), {
+        projectId: 'proj-1',
+      }),
     );
     expect(requests.list).toHaveBeenLastCalledWith(
       { kind: 'inbox', actorId: 'u-sm', canDecideAll: true },
@@ -88,7 +88,10 @@ describe('approval query handlers', () => {
 
     await expect(
       handler.execute(
-        new ListAllApprovalsQuery(actor('u-sm', APPROVAL_DECIDE_PERMISSION), {}),
+        new ListAllApprovalsQuery(
+          actor('u-sm', APPROVAL_DECIDE_PERMISSION),
+          {},
+        ),
       ),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
@@ -106,8 +109,8 @@ describe('approval query handlers', () => {
 
   it('enforces viewer visibility in GetApprovalHandler', async () => {
     const ts = new Date('2026-12-08T09:00:00.000Z');
-    const doc: ApprovalRequestRecord = {
-      _id: '11111111-1111-4111-8111-111111111111',
+    const doc: ApprovalRequestState = {
+      id: '11111111-1111-4111-8111-111111111111',
       subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
       requestedBy: { type: 'user', id: 'u-requester' },
       sourceEventId: 'evt-1',
@@ -118,39 +121,42 @@ describe('approval query handlers', () => {
       updatedAt: ts,
       version: 1,
     };
-    requests.findById.mockResolvedValue(doc);
+    requests.findById.mockResolvedValue(ApprovalRequest.reconstitute(doc));
     const handler = new GetApprovalHandler(requests);
 
     expect(
-      (await handler.execute(new GetApprovalQuery(actor('u-requester'), doc._id)))
-        .id,
-    ).toBe(doc._id);
+      (
+        await handler.execute(
+          new GetApprovalQuery(actor('u-requester'), doc.id),
+        )
+      ).id,
+    ).toBe(doc.id);
     expect(
-      (await handler.execute(new GetApprovalQuery(actor('u-pm'), doc._id))).id,
-    ).toBe(doc._id);
+      (await handler.execute(new GetApprovalQuery(actor('u-pm'), doc.id))).id,
+    ).toBe(doc.id);
     expect(
       (
         await handler.execute(
           new GetApprovalQuery(
             actor('u-sm', APPROVAL_DECIDE_PERMISSION),
-            doc._id,
+            doc.id,
           ),
         )
       ).id,
-    ).toBe(doc._id);
+    ).toBe(doc.id);
     expect(
       (
         await handler.execute(
           new GetApprovalQuery(
             actor('u-admin', APPROVAL_READ_ALL_PERMISSION),
-            doc._id,
+            doc.id,
           ),
         )
       ).id,
-    ).toBe(doc._id);
+    ).toBe(doc.id);
 
     await expect(
-      handler.execute(new GetApprovalQuery(actor('u-outsider'), doc._id)),
+      handler.execute(new GetApprovalQuery(actor('u-outsider'), doc.id)),
     ).rejects.toMatchObject({ code: 'APPROVAL_NOT_FOUND' });
   });
 
@@ -197,18 +203,20 @@ describe('approval query handlers', () => {
 
     const ts = new Date('2026-12-08T09:00:00.000Z');
     for (const status of ['pending', 'approved', 'rejected'] as const) {
-      requests.findById.mockResolvedValueOnce({
-        _id: `req-${status}`,
-        subject: { type: 'arbitrary_subject', id: 's-1', label: 'Any' },
-        requestedBy: { type: 'user', id: 'u-1' },
-        sourceEventId: 'evt-1',
-        source: 'any-service',
-        approvers: [],
-        status,
-        createdAt: ts,
-        updatedAt: ts,
-        version: 1,
-      });
+      requests.findById.mockResolvedValueOnce(
+        ApprovalRequest.reconstitute({
+          id: `req-${status}`,
+          subject: { type: 'arbitrary_subject', id: 's-1', label: 'Any' },
+          requestedBy: { type: 'user', id: 'u-1' },
+          sourceEventId: 'evt-1',
+          source: 'any-service',
+          approvers: [],
+          status,
+          createdAt: ts,
+          updatedAt: ts,
+          version: 1,
+        }),
+      );
       await expect(
         handler.execute(
           new GetApprovalStatusQuery(allowedActor, `req-${status}`),

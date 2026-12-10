@@ -1,4 +1,12 @@
-import type { EventActor } from '@lib-infrastructure/core';
+export interface EventActor {
+  readonly type: 'user' | 'system';
+  readonly id: string;
+}
+
+export interface ApprovalActor {
+  readonly userId: string;
+  readonly permissions: ReadonlySet<string>;
+}
 
 export const APPROVAL_DECIDE_PERMISSION = 'approvals:decide';
 export const APPROVAL_READ_ALL_PERMISSION = 'approvals:read-all';
@@ -32,8 +40,8 @@ export interface ApprovalDecision {
   readonly auto: boolean;
 }
 
-export interface ApprovalRequestRecord {
-  readonly _id: string;
+export interface ApprovalRequestState {
+  readonly id: string;
   readonly subject: ApprovalSubject;
   readonly scope?: ApprovalScope;
   readonly requestedBy: EventActor;
@@ -71,8 +79,8 @@ export interface ApprovalRequestView {
   readonly version: number;
 }
 
-export interface ApprovalScopeApproversRecord {
-  readonly _id: string;
+export interface ApprovalScopeApproversState {
+  readonly id: string;
   readonly approvers: string[];
   readonly revision: number;
 }

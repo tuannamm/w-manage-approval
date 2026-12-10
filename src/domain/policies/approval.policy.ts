@@ -1,20 +1,20 @@
-import type { EventActor } from '@lib-infrastructure/core';
-import type { GatewayActor } from '@lib-infrastructure/gateway-rpc';
 import {
+  type EventActor,
+  type ApprovalActor,
   APPROVAL_DECIDE_PERMISSION,
   APPROVAL_READ_ALL_PERMISSION,
   MAX_DECISION_NOTE_LENGTH,
-  type ApprovalRequestRecord,
+  type ApprovalRequestState,
   type ApprovalRequestView,
   type ApprovalScope,
-  type ApprovalScopeApproversRecord,
+  type ApprovalScopeApproversState,
   type ApprovalSubject,
 } from '../models/approval-request';
 
 export function resolveEffectiveApprovers(
   requestApprovers: readonly string[],
   requestRevision: number,
-  scopeRecord: ApprovalScopeApproversRecord | null,
+  scopeRecord: ApprovalScopeApproversState | null,
 ): { approvers: string[]; approversRevision: number } {
   if (scopeRecord && scopeRecord.revision > requestRevision) {
     return {
@@ -30,7 +30,7 @@ export function resolveEffectiveApprovers(
 
 export function shouldApplyReassign(
   incomingRevision: number,
-  existingScope: ApprovalScopeApproversRecord | null,
+  existingScope: ApprovalScopeApproversState | null,
 ): boolean {
   if (!existingScope) return true;
   return incomingRevision > existingScope.revision;
@@ -45,7 +45,7 @@ export function canActorSelfApprove(
   return approvers.includes(actor.id) || hasDecidePermission;
 }
 
-export function buildApprovalRequestRecord(params: {
+export function buildApprovalRequestState(params: {
   id: string;
   subject: ApprovalSubject;
   scope?: ApprovalScope;
@@ -56,10 +56,10 @@ export function buildApprovalRequestRecord(params: {
   approversRevision?: number;
   autoApprove: boolean;
   now: Date;
-}): ApprovalRequestRecord {
+}): ApprovalRequestState {
   const autoApproved = params.autoApprove && params.requestedBy.type === 'user';
   return {
-    _id: params.id,
+    id: params.id,
     subject: {
       type: params.subject.type,
       id: params.subject.id,
@@ -100,8 +100,8 @@ export function buildApprovalRequestRecord(params: {
 }
 
 export function canDecideApproval(
-  actor: GatewayActor,
-  request: Pick<ApprovalRequestRecord, 'approvers'>,
+  actor: ApprovalActor,
+  request: Pick<ApprovalRequestState, 'approvers'>,
 ): boolean {
   return (
     actor.permissions.has(APPROVAL_DECIDE_PERMISSION) ||
@@ -109,13 +109,13 @@ export function canDecideApproval(
   );
 }
 
-export function canReadAllApprovals(actor: GatewayActor): boolean {
+export function canReadAllApprovals(actor: ApprovalActor): boolean {
   return actor.permissions.has(APPROVAL_READ_ALL_PERMISSION);
 }
 
 export function canViewApproval(
-  actor: GatewayActor,
-  request: Pick<ApprovalRequestRecord, 'requestedBy' | 'approvers'>,
+  actor: ApprovalActor,
+  request: Pick<ApprovalRequestState, 'requestedBy' | 'approvers'>,
 ): boolean {
   if (
     request.requestedBy.type === 'user' &&
@@ -167,10 +167,10 @@ function toIso(value: Date | string): string {
 }
 
 export function toApprovalRequestView(
-  doc: ApprovalRequestRecord,
+  doc: ApprovalRequestState,
 ): ApprovalRequestView {
   return {
-    id: doc._id,
+    id: doc.id,
     subject: {
       type: doc.subject.type,
       id: doc.subject.id,
