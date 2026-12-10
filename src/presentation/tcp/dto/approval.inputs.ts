@@ -6,7 +6,10 @@ import {
   IsUuidV4,
   OptionalField,
 } from '@lib-infrastructure/gateway-rpc/worker';
-import { approvalListSpec } from '../../../bootstrap/list-specs';
+import {
+  approvalListSpec,
+  pendingApprovalListSpec,
+} from '../../../bootstrap/list-specs';
 import {
   MAX_DECISION_NOTE_LENGTH,
   type ApprovalStatus,
@@ -33,6 +36,19 @@ export class ListApprovalsInput extends CursorPageQuery(approvalListSpec) {
   @IsString()
   @IsNonBlank()
   declare projectId?: string;
+}
+
+export class ListPendingApprovalsInput extends CursorPageQuery(
+  pendingApprovalListSpec,
+) {
+  @OptionalField()
+  @IsIn(['desc'])
+  declare order: 'desc';
+
+  @OptionalField()
+  @IsString()
+  @IsNonBlank()
+  declare subjectType?: string;
 }
 
 export class GetApprovalInput {

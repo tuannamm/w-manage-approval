@@ -28,6 +28,7 @@ import {
   ListAllApprovalsHandler,
   ListInboxApprovalsHandler,
   ListMineApprovalsHandler,
+  ListPendingApprovalsHandler,
 } from './application/queries/approval.queries';
 import { resolveApprovalConfig, type ApprovalConfig } from './bootstrap/config';
 import {
@@ -189,6 +190,7 @@ export class AppModule {
         ListAllApprovalsHandler,
         GetApprovalHandler,
         GetApprovalStatusHandler,
+        ListPendingApprovalsHandler,
       ],
     };
   }

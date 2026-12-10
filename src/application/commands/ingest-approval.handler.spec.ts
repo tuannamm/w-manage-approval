@@ -65,6 +65,7 @@ describe('IngestApprovalHandler', () => {
       decideIfPending: jest.fn(),
       reassignPendingByScope: jest.fn().mockResolvedValue(0),
       list: jest.fn(),
+      listPending: jest.fn(),
     };
     scopes = {
       findByProjectId: jest.fn().mockResolvedValue(null),

@@ -9,6 +9,7 @@ import {
   type ApprovalScope,
   type ApprovalScopeApproversState,
   type ApprovalSubject,
+  type PendingApprovalRequestView,
 } from '../models/approval-request';
 
 export function resolveEffectiveApprovers(
@@ -210,5 +211,28 @@ export function toApprovalRequestView(
     createdAt: toIso(doc.createdAt),
     updatedAt: toIso(doc.updatedAt),
     version: doc.version,
+  };
+}
+
+export function toPendingApprovalRequestView(
+  doc: ApprovalRequestState,
+): PendingApprovalRequestView {
+  return {
+    id: doc.id,
+    subject: {
+      type: doc.subject.type,
+      id: doc.subject.id,
+      label: doc.subject.label,
+    },
+    ...(doc.scope !== undefined
+      ? {
+          scope: {
+            projectId: doc.scope.projectId,
+            label: doc.scope.label,
+          },
+        }
+      : {}),
+    approvers: [...doc.approvers],
+    createdAt: toIso(doc.createdAt),
   };
 }

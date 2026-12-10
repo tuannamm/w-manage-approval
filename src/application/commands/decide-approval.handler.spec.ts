@@ -63,6 +63,7 @@ describe('ApproveApprovalHandler & RejectApprovalHandler', () => {
       decideIfPending: jest.fn(),
       reassignPendingByScope: jest.fn(),
       list: jest.fn(),
+      listPending: jest.fn(),
     };
     events = {
       publishCreated: jest.fn(),

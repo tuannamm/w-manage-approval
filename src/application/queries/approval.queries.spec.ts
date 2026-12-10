@@ -17,6 +17,8 @@ import {
   ListInboxApprovalsQuery,
   ListMineApprovalsHandler,
   ListMineApprovalsQuery,
+  ListPendingApprovalsHandler,
+  ListPendingApprovalsQuery,
 } from './approval.queries';
 
 const actor = (userId: string, ...permissions: string[]): GatewayActor => ({
@@ -47,6 +49,7 @@ describe('approval query handlers', () => {
       decideIfPending: jest.fn(),
       reassignPendingByScope: jest.fn(),
       list: jest.fn().mockResolvedValue(emptyPage),
+      listPending: jest.fn().mockResolvedValue(emptyPage),
     };
   });
 
@@ -223,5 +226,79 @@ describe('approval query handlers', () => {
         ),
       ).resolves.toEqual({ status });
     }
+  });
+
+  it('ListPendingApprovalsHandler defaults to denying everyone, enforces APPROVAL_PENDING_CALLERS, and maps PendingApprovalRequestView', async () => {
+    const denyAllHandler = new ListPendingApprovalsHandler(requests, {
+      pendingCallers: new Set(),
+    });
+    for (const caller of [
+      actor('system:w-dashboard'),
+      actor('u-member'),
+      actor('u-sm', APPROVAL_DECIDE_PERMISSION),
+      actor('u-admin', APPROVAL_READ_ALL_PERMISSION),
+    ]) {
+      await expect(
+        denyAllHandler.execute(new ListPendingApprovalsQuery(caller, {})),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+
+    const handler = new ListPendingApprovalsHandler(requests, {
+      pendingCallers: new Set(['system:w-dashboard']),
+    });
+    for (const unauthorized of [
+      actor('u-member'),
+      actor('u-sm', APPROVAL_DECIDE_PERMISSION),
+      actor('u-admin', APPROVAL_READ_ALL_PERMISSION),
+      actor('system:other'),
+    ]) {
+      await expect(
+        handler.execute(new ListPendingApprovalsQuery(unauthorized, {})),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+
+    const ts = new Date('2026-12-08T09:00:00.000Z');
+    requests.listPending.mockResolvedValueOnce({
+      items: [
+        ApprovalRequest.reconstitute({
+          id: 'req-pending-1',
+          subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+          scope: { projectId: 'proj-1', label: 'Core' },
+          requestedBy: { type: 'user', id: 'u-requester' },
+          sourceEventId: 'evt-1',
+          source: 'w-resource-management',
+          approvers: ['u-pm'],
+          approversRevision: 1,
+          status: 'pending',
+          createdAt: ts,
+          updatedAt: ts,
+          version: 1,
+        }),
+      ],
+      pageInfo: emptyPage.pageInfo,
+    });
+
+    const page = await handler.execute(
+      new ListPendingApprovalsQuery(actor('system:w-dashboard'), {
+        limit: 100,
+        subjectType: 'timesheet',
+      }),
+    );
+    expect(requests.listPending).toHaveBeenCalledWith({
+      limit: 100,
+      subjectType: 'timesheet',
+    });
+    expect(page).toEqual({
+      items: [
+        {
+          id: 'req-pending-1',
+          subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+          scope: { projectId: 'proj-1', label: 'Core' },
+          approvers: ['u-pm'],
+          createdAt: '2026-12-08T09:00:00.000Z',
+        },
+      ],
+      pageInfo: emptyPage.pageInfo,
+    });
   });
 });

@@ -17,15 +17,18 @@ import {
   ListAllApprovalsQuery,
   ListInboxApprovalsQuery,
   ListMineApprovalsQuery,
+  ListPendingApprovalsQuery,
 } from '../../application/queries/approval.queries';
 import type {
   ApprovalRequestStatusView,
   ApprovalRequestView,
+  PendingApprovalRequestView,
 } from '../../domain/models/approval-request';
 import {
   ApproveApprovalInput,
   GetApprovalInput,
   ListApprovalsInput,
+  ListPendingApprovalsInput,
   RejectApprovalInput,
 } from './dto/approval.inputs';
 import { ApprovalErrorFilter } from './filters/approval-error.filter';
@@ -82,6 +85,18 @@ export class ApprovalRpcController {
     return this.queryBus.execute(
       new GetApprovalStatusQuery(actor, requestId ?? ''),
     );
+  }
+
+  /**
+   * Internal pending request list for system callers only (no gateway route).
+   * Remains generic across all approval subject types.
+   */
+  @MessagePattern('approval.requests.listPending')
+  listPending(
+    @Payload() input: ListPendingApprovalsInput,
+    @CurrentActor() actor: GatewayActor,
+  ): Promise<Page<PendingApprovalRequestView>> {
+    return this.queryBus.execute(new ListPendingApprovalsQuery(actor, input));
   }
 
   @MessagePattern('approval.approve')

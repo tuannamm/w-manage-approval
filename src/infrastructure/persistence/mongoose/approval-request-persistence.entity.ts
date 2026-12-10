@@ -22,6 +22,10 @@ import type {
       options: { name: 'approval_status_created_at_desc' },
     },
     {
+      fields: { status: 1, 'subject.type': 1, createdAt: -1, _id: -1 },
+      options: { name: 'approval_status_subject_type_created_at_desc' },
+    },
+    {
       fields: { approvers: 1, status: 1, createdAt: -1, _id: -1 },
       options: { name: 'approval_approvers_status_created_at_desc' },
     },

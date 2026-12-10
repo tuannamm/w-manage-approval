@@ -77,6 +77,7 @@ import {
   MAX_APPROVAL_APPROVERS,
   MAX_APPROVAL_LABEL_LENGTH,
   type ApprovalRequestView,
+  type PendingApprovalRequestView,
 } from '../src/domain/models/approval-request';
 import {
   IngestApprovalCommand,
@@ -547,6 +548,8 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     process.env.APPROVAL_PRECHECK_CONFIG = precheckConfigPath;
     process.env.APPROVAL_STATUS_CALLERS =
       'system:status-reader,system:status-auditor';
+    process.env.APPROVAL_PENDING_CALLERS =
+      'system:pending-reader,system:w-dashboard';
 
     approvalApp = await NestFactory.create(
       AppModule.forRoot({ relay: { intervalMs: 40, batchSize: 10 } }),
@@ -573,6 +576,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
         'approval.list',
         'approval.get',
         'approval.requests.status',
+        'approval.requests.listPending',
         'approval.approve',
         'approval.reject',
       ]),
@@ -740,6 +744,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
         { approvers: 1, status: 1, createdAt: -1, _id: -1 },
         { 'requestedBy.id': 1, createdAt: -1, _id: -1 },
         { 'scope.projectId': 1, status: 1, createdAt: -1, _id: -1 },
+        { status: 1, 'subject.type': 1, createdAt: -1, _id: -1 },
         { 'subject.type': 1, 'subject.id': 1, status: 1 },
       ]),
     );
@@ -2589,6 +2594,172 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
       await expect(systemCall(rejectedId)).resolves.toEqual({ status: 'rejected' });
       await expect(systemCall(randomUUID())).resolves.toEqual({
         status: 'not_found',
+      });
+    });
+
+    it('approval.requests.listPending: enforces APPROVAL_PENDING_CALLERS, filters pending only + subjectType, strips internal fields, and paginates up to 500', async () => {
+      const sendPendingSeed = async (
+        type: string,
+        id: string,
+        label: string,
+        scope?: { projectId: string; label: string },
+      ): Promise<string> => {
+        await sendCommand(
+          { type: 'user', id: 'u-member' },
+          () =>
+            new TestCreateApprovalRequestCommandCtor({
+              subject: { type, id, label },
+              ...(scope ? { scope, scopeRevision: 1 } : {}),
+              approvers: ['u-pm-1'],
+            }),
+          `corr-${id}`,
+        );
+        const doc = await until(() => approvals.findOne({ 'subject.id': id }));
+        return String(doc._id);
+      };
+
+      const pendingTs1 = await sendPendingSeed(
+        'timesheet',
+        'lp-ts-1',
+        'Week 49',
+        { projectId: 'proj-lp-1', label: 'Alpha' },
+      );
+      const pendingTs2 = await sendPendingSeed(
+        'timesheet',
+        'lp-ts-2',
+        'Week 50',
+        { projectId: 'proj-lp-1', label: 'Alpha' },
+      );
+      const pendingTs3 = await sendPendingSeed(
+        'timesheet',
+        'lp-ts-3',
+        'Week 51',
+        { projectId: 'proj-lp-1', label: 'Alpha' },
+      );
+      const pendingExpense = await sendPendingSeed(
+        'expense',
+        'lp-exp-1',
+        'Travel',
+      );
+      const decidedApproved = await sendPendingSeed(
+        'timesheet',
+        'lp-ts-approved',
+        'Approved Week',
+        { projectId: 'proj-lp-1', label: 'Alpha' },
+      );
+      const decidedRejected = await sendPendingSeed(
+        'timesheet',
+        'lp-ts-rejected',
+        'Rejected Week',
+        { projectId: 'proj-lp-1', label: 'Alpha' },
+      );
+
+      await approve('u-pm-1', decidedApproved);
+      await rpc<ApprovalRequestView>(
+        'approval.reject',
+        gatewayPayload('u-pm-1', [], { id: decidedRejected, note: 'reject' }),
+      );
+
+      await expect(
+        firstValueFrom(
+          rpcClient!.send('approval.requests.listPending', {}),
+        ),
+      ).rejects.toMatchObject({ statusCode: 401, code: 'UNAUTHENTICATED' });
+
+      for (const unauthorizedSub of [
+        'u-pm-1',
+        'system:status-reader',
+        'system:unlisted',
+      ]) {
+        await expect(
+          rpc('approval.requests.listPending', {
+            user: {
+              sub: unauthorizedSub,
+              iss: 'http://localhost:8081/realms/pm',
+              permissions: [
+                APPROVAL_READ_ALL_PERMISSION,
+                APPROVAL_DECIDE_PERMISSION,
+              ],
+            },
+          }),
+        ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+      }
+
+      const listPendingRpc = (fields: Record<string, unknown> = {}) =>
+        rpc<Page<PendingApprovalRequestView>>('approval.requests.listPending', {
+          ...fields,
+          user: {
+            sub: 'system:w-dashboard',
+            iss: 'w-dashboard',
+            permissions: [],
+          },
+        });
+
+      const allPending = await listPendingRpc();
+      const allIds = allPending.items.map((item) => item.id);
+      expect(allIds).toEqual(
+        expect.arrayContaining([
+          pendingTs1,
+          pendingTs2,
+          pendingTs3,
+          pendingExpense,
+        ]),
+      );
+      expect(allIds).not.toContain(decidedApproved);
+      expect(allIds).not.toContain(decidedRejected);
+
+      const scopedItem = allPending.items.find((item) => item.id === pendingTs1)!;
+      expect(Object.keys(scopedItem).sort()).toEqual([
+        'approvers',
+        'createdAt',
+        'id',
+        'scope',
+        'subject',
+      ]);
+      expect(scopedItem).toMatchObject({
+        id: pendingTs1,
+        subject: { type: 'timesheet', id: 'lp-ts-1', label: 'Week 49' },
+        scope: { projectId: 'proj-lp-1', label: 'Alpha' },
+        approvers: ['u-pm-1'],
+      });
+
+      const unscopedItem = allPending.items.find(
+        (item) => item.id === pendingExpense,
+      )!;
+      expect(Object.keys(unscopedItem).sort()).toEqual([
+        'approvers',
+        'createdAt',
+        'id',
+        'subject',
+      ]);
+
+      const page1 = await listPendingRpc({
+        subjectType: 'timesheet',
+        limit: 2,
+      });
+      expect(page1.items).toHaveLength(2);
+      expect(page1.items.every((item) => item.subject.type === 'timesheet')).toBe(
+        true,
+      );
+      expect(page1.pageInfo.hasNext).toBe(true);
+      expect(page1.pageInfo.nextCursor).toBeTruthy();
+
+      const page2 = await listPendingRpc({
+        subjectType: 'timesheet',
+        limit: 2,
+        cursor: page1.pageInfo.nextCursor!,
+      });
+      expect(page2.items).toHaveLength(1);
+      expect(page2.pageInfo.hasNext).toBe(false);
+      expect(page2.pageInfo.nextCursor).toBeNull();
+      expect(
+        new Set([...page1.items, ...page2.items].map((item) => item.id)),
+      ).toEqual(new Set([pendingTs1, pendingTs2, pendingTs3]));
+
+      const maxLimitPage = await listPendingRpc({ limit: 500 });
+      expect(maxLimitPage.pageInfo.limit).toBe(500);
+      await expect(listPendingRpc({ limit: 501 })).rejects.toMatchObject({
+        statusCode: 400,
       });
     });
 

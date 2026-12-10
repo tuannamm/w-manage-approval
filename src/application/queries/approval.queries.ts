@@ -11,16 +11,19 @@ import {
   APPROVAL_DECIDE_PERMISSION,
   type ApprovalRequestStatusView,
   type ApprovalRequestView,
+  type PendingApprovalRequestView,
 } from '../../domain/models/approval-request';
 import {
   canReadAllApprovals,
   canViewApproval,
   toApprovalRequestView,
+  toPendingApprovalRequestView,
 } from '../../domain/policies/approval.policy';
 import { ApplicationError } from '../errors/application-error';
 import type {
   ApprovalListFilter,
   ApprovalRequestRepositoryPort,
+  PendingApprovalListFilter,
 } from '../ports/approval.ports';
 
 export class ListInboxApprovalsQuery {
@@ -55,6 +58,13 @@ export class GetApprovalStatusQuery {
   constructor(
     readonly actor: GatewayActor,
     readonly requestId: string,
+  ) {}
+}
+
+export class ListPendingApprovalsQuery {
+  constructor(
+    readonly actor: GatewayActor,
+    readonly filter: PendingApprovalListFilter,
   ) {}
 }
 
@@ -182,5 +192,31 @@ export class GetApprovalStatusHandler implements IQueryHandler<
     }
     const existing = await this.requests.findById(requestId);
     return { status: existing ? existing.status : 'not_found' };
+  }
+}
+
+@QueryHandler(ListPendingApprovalsQuery)
+export class ListPendingApprovalsHandler implements IQueryHandler<
+  ListPendingApprovalsQuery,
+  Page<PendingApprovalRequestView>
+> {
+  constructor(
+    @Inject(APPROVAL_REQUEST_REPOSITORY)
+    private readonly requests: ApprovalRequestRepositoryPort,
+    @Inject(APPROVAL_CONFIG)
+    private readonly config: Pick<ApprovalConfig, 'pendingCallers'>,
+  ) {}
+
+  async execute(
+    query: ListPendingApprovalsQuery,
+  ): Promise<Page<PendingApprovalRequestView>> {
+    if (!this.config.pendingCallers.has(query.actor.userId)) {
+      throw new ApplicationError(
+        'FORBIDDEN',
+        'Caller is not allowed to list pending approval requests',
+      );
+    }
+    const page = await this.requests.listPending(query.filter);
+    return { ...page, items: page.items.map(toPendingApprovalRequestView) };
   }
 }

@@ -16,8 +16,8 @@ export const DEFAULT_PRECHECK_RETRIES = 1;
 export const MAX_PRECHECK_RETRIES = 3;
 const MAX_PRECHECK_RULES = 100;
 const MAX_PRECHECK_FILE_BYTES = 64 * 1024;
-const MAX_STATUS_CALLERS = 100;
-const MAX_STATUS_CALLER_LENGTH = 200;
+const MAX_CALLERS = 100;
+const MAX_CALLER_LENGTH = 200;
 const RULE_KEYS = new Set(['service', 'pattern', 'timeoutMs', 'retries']);
 
 export interface ApprovalConfig {
@@ -25,6 +25,8 @@ export interface ApprovalConfig {
   readonly precheckRules: ReadonlyMap<string, PrecheckRule>;
   /** Identities authorized to call internal `approval.requests.status`. Empty = none. */
   readonly statusCallers: ReadonlySet<string>;
+  /** Identities authorized to call internal `approval.requests.listPending`. Empty = none. */
+  readonly pendingCallers: ReadonlySet<string>;
   readonly approvalCollection: string;
   readonly approvalScopeCollection: string;
   readonly rabbitmqQueue: string;
@@ -52,6 +54,7 @@ export function resolveApprovalConfig(
   return {
     precheckRules: loadPrecheckRules(env),
     statusCallers: parseStatusCallers(env.APPROVAL_STATUS_CALLERS),
+    pendingCallers: parsePendingCallers(env.APPROVAL_PENDING_CALLERS),
     approvalCollection: readNonEmpty(
       env,
       'APPROVAL_COLLECTION',
@@ -167,24 +170,37 @@ function loadPrecheckRules(
   return parsePrecheckRules(document, 'APPROVAL_PRECHECK_CONFIG');
 }
 
-export function parseStatusCallers(
+export function parseCallerAllowlist(
   raw: string | undefined,
+  envKey: string,
 ): ReadonlySet<string> {
   if (raw === undefined || raw.trim() === '') return new Set();
   const entries = raw.split(',').map((item) => item.trim());
-  if (entries.length > MAX_STATUS_CALLERS) {
+  if (entries.length > MAX_CALLERS) {
     throw new Error(
-      `APPROVAL_STATUS_CALLERS cannot list more than ${MAX_STATUS_CALLERS} callers`,
+      `${envKey} cannot list more than ${MAX_CALLERS} callers`,
     );
   }
   const callers = new Set<string>();
   for (const caller of entries) {
-    if (!caller || /\s/.test(caller) || caller.length > MAX_STATUS_CALLER_LENGTH) {
+    if (!caller || /\s/.test(caller) || caller.length > MAX_CALLER_LENGTH) {
       throw new Error(
-        `APPROVAL_STATUS_CALLERS contains an invalid caller identity`,
+        `${envKey} contains an invalid caller identity`,
       );
     }
     callers.add(caller);
   }
   return callers;
+}
+
+export function parseStatusCallers(
+  raw: string | undefined,
+): ReadonlySet<string> {
+  return parseCallerAllowlist(raw, 'APPROVAL_STATUS_CALLERS');
+}
+
+export function parsePendingCallers(
+  raw: string | undefined,
+): ReadonlySet<string> {
+  return parseCallerAllowlist(raw, 'APPROVAL_PENDING_CALLERS');
 }

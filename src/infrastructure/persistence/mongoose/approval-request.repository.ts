@@ -5,9 +5,13 @@ import type {
   ApprovalListScope,
   ApprovalRequestRepositoryPort,
   DecideIfPendingParams,
+  PendingApprovalListFilter,
   ReassignPendingParams,
 } from '../../../application/ports/approval.ports';
-import { approvalListSpec } from '../../../bootstrap/list-specs';
+import {
+  approvalListSpec,
+  pendingApprovalListSpec,
+} from '../../../bootstrap/list-specs';
 import type { ApprovalRequest } from '../../../domain/models/approval-request.aggregate';
 import { ApprovalRequestMapper } from './approval.mapper';
 import { ApprovalRequestPersistenceRepository } from './approval-persistence.repository';
@@ -118,13 +122,6 @@ export class MongoApprovalRequestRepository implements ApprovalRequestRepository
     scope: ApprovalListScope,
     filter: ApprovalListFilter,
   ): Promise<Page<ApprovalRequest>> {
-    if (filter.order !== undefined && filter.order !== 'desc') {
-      throw new PaginationError(
-        'INVALID_SORT',
-        'Only descending createdAt order is supported',
-      );
-    }
-
     let baseScope: Record<string, unknown> | undefined;
     let routeScope: Record<string, unknown>;
 
@@ -155,10 +152,52 @@ export class MongoApprovalRequestRepository implements ApprovalRequestRepository
       mongoFilter['scope.projectId'] = filter.projectId;
     }
 
+    return this.paginateRequests(
+      approvalListSpec,
+      filter,
+      baseScope,
+      mongoFilter,
+      routeScope,
+    );
+  }
+
+  async listPending(
+    filter: PendingApprovalListFilter,
+  ): Promise<Page<ApprovalRequest>> {
+    const mongoFilter: Record<string, unknown> = {};
+    if (filter.subjectType !== undefined) {
+      mongoFilter['subject.type'] = filter.subjectType;
+    }
+    return this.paginateRequests(
+      pendingApprovalListSpec,
+      filter,
+      { status: 'pending' },
+      mongoFilter,
+      { route: 'pending' },
+    );
+  }
+
+  private async paginateRequests(
+    spec: typeof approvalListSpec | typeof pendingApprovalListSpec,
+    filter: Pick<
+      ApprovalListFilter,
+      'sort' | 'order' | 'limit' | 'cursor' | 'anchor'
+    >,
+    baseScope: Record<string, unknown> | undefined,
+    mongoFilter: Record<string, unknown>,
+    routeScope: Record<string, unknown>,
+  ): Promise<Page<ApprovalRequest>> {
+    if (filter.order !== undefined && filter.order !== 'desc') {
+      throw new PaginationError(
+        'INVALID_SORT',
+        'Only descending createdAt order is supported',
+      );
+    }
+
     return paginate<ApprovalRequest, ApprovalRequestPersistenceEntity>(
       this.model,
       {
-        spec: approvalListSpec,
+        spec,
         request: {
           sort: filter.sort,
           order: filter.order,

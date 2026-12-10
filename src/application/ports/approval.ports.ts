@@ -36,6 +36,15 @@ export interface ApprovalListFilter {
   readonly projectId?: string;
 }
 
+export interface PendingApprovalListFilter {
+  readonly sort?: string;
+  readonly order?: 'asc' | 'desc';
+  readonly limit?: number;
+  readonly cursor?: string;
+  readonly anchor?: string;
+  readonly subjectType?: string;
+}
+
 export interface DecideIfPendingParams {
   readonly id: string;
   readonly expectedVersion: number;
@@ -65,6 +74,9 @@ export interface ApprovalRequestRepositoryPort {
   list(
     scope: ApprovalListScope,
     filter: ApprovalListFilter,
+  ): Promise<Page<ApprovalRequest>>;
+  listPending(
+    filter: PendingApprovalListFilter,
   ): Promise<Page<ApprovalRequest>>;
 }
 

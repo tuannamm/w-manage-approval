@@ -22,6 +22,14 @@ export interface ApprovalRequestStatusView {
   readonly status: ApprovalRequestStatus;
 }
 
+export interface PendingApprovalRequestView {
+  readonly id: string;
+  readonly subject: ApprovalSubject;
+  readonly scope?: ApprovalScope;
+  readonly approvers: string[];
+  readonly createdAt: string;
+}
+
 export interface ApprovalSubject {
   readonly type: string;
   readonly id: string;

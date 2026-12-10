@@ -2,6 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  parsePendingCallers,
   parsePrecheckRules,
   parseStatusCallers,
   resolveApprovalConfig,
@@ -12,6 +13,7 @@ describe('resolveApprovalConfig', () => {
     expect(resolveApprovalConfig({})).toEqual({
       precheckRules: new Map(),
       statusCallers: new Set(),
+      pendingCallers: new Set(),
       approvalCollection: 'approval_requests',
       approvalScopeCollection: 'approval_scope_approvers',
       rabbitmqQueue: 'w-manage-approval',
@@ -29,10 +31,12 @@ describe('resolveApprovalConfig', () => {
         RABBITMQ_EXCHANGE: ' custom.events ',
         REGISTRY_URL: ' http://127.0.0.1:8501 ',
         APPROVAL_STATUS_CALLERS: ' system:svc-a, system:svc-b ',
+        APPROVAL_PENDING_CALLERS: ' system:w-dashboard, system:reader ',
       }),
     ).toEqual({
       precheckRules: new Map(),
       statusCallers: new Set(['system:svc-a', 'system:svc-b']),
+      pendingCallers: new Set(['system:w-dashboard', 'system:reader']),
       approvalCollection: 'custom_approvals',
       approvalScopeCollection: 'custom_scopes',
       rabbitmqQueue: 'custom.queue',
@@ -62,6 +66,18 @@ describe('resolveApprovalConfig', () => {
     expect(() => parseStatusCallers('svc-a,,svc-b')).toThrow(/invalid caller/);
     expect(() => parseStatusCallers('svc a')).toThrow(/invalid caller/);
     expect(() => parseStatusCallers('x'.repeat(201))).toThrow(/invalid caller/);
+  });
+
+  it('parses APPROVAL_PENDING_CALLERS allowlist and rejects malformed entries', () => {
+    expect(parsePendingCallers(undefined)).toEqual(new Set());
+    expect(parsePendingCallers('   ')).toEqual(new Set());
+    expect(parsePendingCallers(' system:w-dashboard , svc-b , system:w-dashboard ')).toEqual(
+      new Set(['system:w-dashboard', 'svc-b']),
+    );
+    expect(() => parsePendingCallers('svc-a,,svc-b')).toThrow(
+      /APPROVAL_PENDING_CALLERS/,
+    );
+    expect(() => parsePendingCallers('svc a')).toThrow(/APPROVAL_PENDING_CALLERS/);
   });
 });
 

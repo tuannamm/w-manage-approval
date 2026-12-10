@@ -8,6 +8,7 @@ import {
   ApproveApprovalInput,
   GetApprovalInput,
   ListApprovalsInput,
+  ListPendingApprovalsInput,
   RejectApprovalInput,
 } from './approval.inputs';
 
@@ -130,6 +131,43 @@ describe('approval RPC DTOs', () => {
           id: VALID_ID,
           note: 'y'.repeat(1001),
         }),
+      ).toThrow();
+    });
+  });
+
+  describe('ListPendingApprovalsInput', () => {
+    it('defaults limit to 100 and accepts up to 500 with subjectType and cursor', () => {
+      const defaults = parseGatewayInput(ListPendingApprovalsInput, {});
+      expect(defaults.sort).toBe('createdAt');
+      expect(defaults.order).toBe('desc');
+      expect(defaults.limit).toBe(100);
+      expect(defaults.subjectType).toBeUndefined();
+
+      const custom = parseGatewayInput(ListPendingApprovalsInput, {
+        limit: '500',
+        subjectType: 'timesheet',
+        cursor: 'abc_123',
+      });
+      expect(custom.limit).toBe(500);
+      expect(custom.subjectType).toBe('timesheet');
+      expect(custom.cursor).toBe('abc_123');
+    });
+
+    it('rejects out-of-range limit, ascending order, blank subjectType, and unknown fields', () => {
+      expect(() =>
+        parseGatewayInput(ListPendingApprovalsInput, { limit: 501 }),
+      ).toThrow();
+      expect(() =>
+        parseGatewayInput(ListPendingApprovalsInput, { limit: 0 }),
+      ).toThrow();
+      expect(() =>
+        parseGatewayInput(ListPendingApprovalsInput, { order: 'asc' }),
+      ).toThrow();
+      expect(() =>
+        parseGatewayInput(ListPendingApprovalsInput, { subjectType: '   ' }),
+      ).toThrow();
+      expect(() =>
+        parseGatewayInput(ListPendingApprovalsInput, { status: 'pending' }),
       ).toThrow();
     });
   });

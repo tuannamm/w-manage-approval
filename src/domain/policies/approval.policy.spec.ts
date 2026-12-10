@@ -14,6 +14,7 @@ import {
   resolveEffectiveApprovers,
   shouldApplyReassign,
   toApprovalRequestView,
+  toPendingApprovalRequestView,
 } from './approval.policy';
 
 const mkActor = (userId: string, ...permissions: string[]): ApprovalActor => ({
@@ -284,6 +285,50 @@ describe('approval domain policies', () => {
         updatedAt: '2026-12-08T10:10:00.000Z',
         version: 1,
       });
+    });
+  });
+
+  describe('toPendingApprovalRequestView', () => {
+    it('returns only pending-view fields with and without scope', () => {
+      const now = new Date('2026-12-08T10:10:00.000Z');
+      const withScope = buildApprovalRequestState({
+        id: 'req-scoped',
+        subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+        scope: { projectId: 'proj-1', label: 'Alpha' },
+        requestedBy: { type: 'user', id: 'u-member' },
+        sourceEventId: 'evt-1',
+        source: 'w-resource-management',
+        approvers: ['u-pm'],
+        approversRevision: 3,
+        autoApprove: false,
+        now,
+      });
+      expect(toPendingApprovalRequestView(withScope)).toEqual({
+        id: 'req-scoped',
+        subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+        scope: { projectId: 'proj-1', label: 'Alpha' },
+        approvers: ['u-pm'],
+        createdAt: '2026-12-08T10:10:00.000Z',
+      });
+
+      const withoutScope = buildApprovalRequestState({
+        id: 'req-unscoped',
+        subject: { type: 'expense', id: 'exp-1', label: 'Travel' },
+        requestedBy: { type: 'user', id: 'u-member' },
+        sourceEventId: 'evt-2',
+        source: 'w-finance',
+        approvers: [],
+        autoApprove: false,
+        now,
+      });
+      const view = toPendingApprovalRequestView(withoutScope);
+      expect(view).toEqual({
+        id: 'req-unscoped',
+        subject: { type: 'expense', id: 'exp-1', label: 'Travel' },
+        approvers: [],
+        createdAt: '2026-12-08T10:10:00.000Z',
+      });
+      expect(Object.hasOwn(view, 'scope')).toBe(false);
     });
   });
 });
