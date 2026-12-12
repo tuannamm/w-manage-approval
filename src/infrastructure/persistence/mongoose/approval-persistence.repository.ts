@@ -9,10 +9,6 @@ export class ApprovalRequestPersistenceRepository extends MongoDBRepository<Appr
   getModel() {
     return this.model;
   }
-  override async onModuleInit(): Promise<void> {
-    await super.onModuleInit();
-    await this.ensureIndexes();
-  }
 }
 
 export class ApprovalScopePersistenceRepository extends MongoDBRepository<ApprovalScopePersistenceEntity> {

@@ -49,7 +49,9 @@ import {
 import {
   acquireTestInfra,
   type TestInfraScope,
+  createTestIndexes,
 } from '@lib-infrastructure/jest-preset/test-infra';
+import { MANAGE_APPROVAL_TEST_INDEXES } from './index-specs';
 import {
   BaseCommand,
   CommandBus,
@@ -590,6 +592,10 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     approvalRabbit = approvalApp.get(RabbitMQService);
     approvalConn = approvalApp.get<Connection>(getDatabaseConnectionToken());
     approvals = approvalConn.db!.collection(approvalCollection);
+    await createTestIndexes(
+      approvalConn,
+      MANAGE_APPROVAL_TEST_INDEXES.map((spec) => ({ ...spec, collection: approvalCollection })),
+    );
     scopes = approvalConn.db!.collection(scopeCollection);
     inbox = approvalConn.db!.collection(INBOX_COLLECTION);
     outbox = approvalConn.db!.collection(OUTBOX_COLLECTION);
@@ -734,30 +740,7 @@ describe('w-manage-approval integration (real Mongo rs0 + RabbitMQ)', () => {
     await drainQueue(dlq);
   });
 
-  it('creates all required indexes (including partial unique pending subject) and does not auto-bind queue', async () => {
-    const indexes = await approvals.indexes();
-    const indexKeys = indexes.map((i) => i.key);
-    expect(indexKeys).toEqual(
-      expect.arrayContaining([
-        { createdAt: -1, _id: -1 },
-        { status: 1, createdAt: -1, _id: -1 },
-        { approvers: 1, status: 1, createdAt: -1, _id: -1 },
-        { 'requestedBy.id': 1, createdAt: -1, _id: -1 },
-        { 'scope.projectId': 1, status: 1, createdAt: -1, _id: -1 },
-        { status: 1, 'subject.type': 1, createdAt: -1, _id: -1 },
-        { 'subject.type': 1, 'subject.id': 1, status: 1 },
-      ]),
-    );
-
-    const partialUnique = indexes.find(
-      (i) => i.name === 'approval_subject_pending_unique',
-    );
-    expect(partialUnique).toBeDefined();
-    expect(partialUnique?.unique).toBe(true);
-    expect(partialUnique?.partialFilterExpression).toEqual({
-      status: 'pending',
-    });
-
+  it('does not auto-bind queue', async () => {
     // Unbound routing key fails mandatory publish -> proves w-manage-approval does not auto-bind to pm.events.
     await expect(
       approvalRabbit.publishEvent(

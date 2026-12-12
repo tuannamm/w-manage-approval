@@ -12,44 +12,6 @@ import type {
   versionKey: false,
   autoIndex: false,
   bufferCommands: true,
-  indexes: [
-    {
-      fields: { createdAt: -1, _id: -1 },
-      options: { name: 'approval_created_at_desc' },
-    },
-    {
-      fields: { status: 1, createdAt: -1, _id: -1 },
-      options: { name: 'approval_status_created_at_desc' },
-    },
-    {
-      fields: { status: 1, 'subject.type': 1, createdAt: -1, _id: -1 },
-      options: { name: 'approval_status_subject_type_created_at_desc' },
-    },
-    {
-      fields: { approvers: 1, status: 1, createdAt: -1, _id: -1 },
-      options: { name: 'approval_approvers_status_created_at_desc' },
-    },
-    {
-      fields: { 'requestedBy.id': 1, createdAt: -1, _id: -1 },
-      options: { name: 'approval_requested_by_created_at_desc' },
-    },
-    {
-      fields: { 'scope.projectId': 1, status: 1, createdAt: -1, _id: -1 },
-      options: { name: 'approval_scope_project_status_created_at_desc' },
-    },
-    {
-      fields: { 'subject.type': 1, 'subject.id': 1, status: 1 },
-      options: { name: 'approval_subject_status' },
-    },
-    {
-      fields: { 'subject.type': 1, 'subject.id': 1 },
-      options: {
-        name: 'approval_subject_pending_unique',
-        unique: true,
-        partialFilterExpression: { status: 'pending' },
-      },
-    },
-  ],
 })
 export class ApprovalRequestPersistenceEntity {
   @Field({ type: String, required: true })
